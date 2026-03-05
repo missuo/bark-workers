@@ -78,7 +78,7 @@ Parameter precedence:
 npm install
 ```
 
-## D1 Setup
+## Deployment Guide
 
 1. Create a D1 database:
 
@@ -86,12 +86,20 @@ npm install
 npx wrangler d1 create bark-workers
 ```
 
-2. Put the returned `database_id` into `wrangler.toml` under `[[d1_databases]]`.
+2. Update `wrangler.toml`:
+   - Put the returned `database_id` into `[[d1_databases]]`.
+   - Ensure the D1 binding name is `DB`.
 
 3. Apply migrations:
 
 ```bash
 npx wrangler d1 migrations apply bark-workers --remote
+```
+
+4. Deploy (final step):
+
+```bash
+npm run deploy
 ```
 
 ## Runtime Parameters
@@ -111,12 +119,6 @@ All behavior is fixed to defaults in code (same style as `bark-worker-server` de
 
 ```bash
 npm run dev
-```
-
-## Deploy
-
-```bash
-npm run deploy
 ```
 
 ## Examples
