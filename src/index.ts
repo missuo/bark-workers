@@ -52,7 +52,11 @@ app.onError((err, c) => {
   return c.json(failed(status, err.message), status)
 })
 
-app.get('/', (c) => c.text('ok'))
+app.get('/', (c) =>
+  c.text(
+    'This Bark App backend is provided for free by OwO Network, LLC. We do not collect any of your information. Our service is deployed on Cloudflare and powered by Cloudflare Workers for reliability. We do not limit request volume or frequency, so feel free to use it.'
+  )
+)
 
 app.get('/ping', (c) => c.json(success('pong')))
 
@@ -560,24 +564,38 @@ async function formParams(c: AppContext): Promise<Record<string, unknown>> {
     return {}
   }
 
-  try {
-    const body = await c.req.parseBody({ all: true })
-    const out: Record<string, unknown> = {}
-    for (const [key, value] of Object.entries(body)) {
-      if (Array.isArray(value)) {
-        if (value.length > 0 && typeof value[0] === 'string') {
-          out[key] = value[0]
+  const contentType = (c.req.header('content-type') ?? '').toLowerCase()
+  if (contentType.includes('multipart/form-data')) {
+    try {
+      const body = await c.req.parseBody({ all: true })
+      const out: Record<string, unknown> = {}
+      for (const [key, value] of Object.entries(body)) {
+        if (Array.isArray(value)) {
+          if (value.length > 0 && typeof value[0] === 'string') {
+            out[key] = value[0]
+          }
+          continue
         }
-        continue
+        if (typeof value === 'string') {
+          out[key] = value
+        }
       }
-      if (typeof value === 'string') {
-        out[key] = value
-      }
+      return out
+    } catch {
+      return {}
     }
-    return out
-  } catch {
+  }
+
+  const raw = await c.req.text()
+  if (raw.trim() === '') {
     return {}
   }
+
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of new URLSearchParams(raw).entries()) {
+    out[key] = value
+  }
+  return out
 }
 
 async function jsonParams(c: AppContext): Promise<Record<string, unknown>> {

@@ -4,7 +4,7 @@ A `Hono + Cloudflare D1` Bark Server compatible implementation that can be deplo
 
 ## Implemented Endpoints
 
-- `GET /` -> `ok`
+- `GET /` -> service notice text
 - `GET /ping`
 - `GET /healthz`
 - `GET /info`
