@@ -17,6 +17,9 @@ A `Hono + Cloudflare D1` Bark Server compatible implementation that can be deplo
   - `GET/POST /:device_key/:body`
   - `GET/POST /:device_key/:title/:body`
   - `GET/POST /:device_key/:title/:subtitle/:body`
+- MCP (Streamable HTTP):
+  - `POST /mcp` (`device_key` supplied in tool arguments)
+  - `POST /mcp/:device_key` (`device_key` fixed by the URL)
 
 ## Query Parameters
 
@@ -54,6 +57,7 @@ Supported query parameters:
 | `badge` | string/number | no | App badge number |
 | `call` | `1`/`true` | no | Repeat ringtone behavior |
 | `isArchive` | `1`/`true` | no | Archive behavior |
+| `ttl` | integer | no | Time to live for archived messages, in seconds; expired archived messages are deleted automatically |
 | `copy` | string | no | Copy text |
 | `autoCopy` | `1`/`true` | no | Auto-copy behavior |
 | `action` | string | no | Notification tap action |
@@ -71,6 +75,74 @@ Parameter precedence:
 
 1. For `POST /push` with JSON: `JSON body < query < path params`
 2. For form/legacy requests: `query < form body < path params`
+
+## MCP
+
+The worker speaks [MCP](https://modelcontextprotocol.io/) over Streamable HTTP, so AI agents can send
+notifications through Bark. It exposes a single `notify` tool.
+
+| Endpoint | Description |
+| --- | --- |
+| `/mcp` | Generic endpoint. Requires `device_key` in the tool arguments. |
+| `/mcp/:device_key` | Device-specific endpoint. `device_key` is taken from the URL, so the agent does not need to know it. |
+
+The transport mirrors `bark-server`'s `mcp-go` setup: SSE streaming is disabled (`GET /mcp` returns
+`405`), `POST` requests must be `application/json` and are answered with a single JSON-RPC response,
+and `initialize` returns an `Mcp-Session-Id` header that later requests must carry. Session IDs are
+validated by format only (prefix plus UUID), so any worker instance accepts a session issued by
+another one; initialized session IDs are additionally remembered in-process, only so that sampling
+responses get the same reply upstream gives. Negotiated protocol versions are `2025-11-25`,
+`2025-06-18`, `2025-03-26` and `2024-11-05`.
+
+Claude Code:
+
+```bash
+claude mcp add bark --transport http https://<your-worker>/mcp/<device-key>
+```
+
+Cherry Studio / VS Code:
+
+```json
+{
+  "mcpServers": {
+    "bark": {
+      "type": "streamableHttp",
+      "url": "https://<your-worker>/mcp/<device-key>"
+    }
+  }
+}
+```
+
+Tool arguments: `title`, `subtitle`, `body`, `markdown`, `level`, `volume`, `badge`, `call`, `sound`,
+`icon`, `image`, `group`, `isArchive`, `ttl`, `url`, `copy` (plus `device_key` on `/mcp`).
+
+## Differences from bark-server
+
+Request parsing and response structures follow `bark-server` (Go) closely enough to be a drop-in for
+Bark and MCP clients: routes, status codes, `CommonResp` shapes, parameter precedence, path
+unescaping, APNs payloads and headers, MCP JSON-RPC envelopes and the `notify` tool schema all match,
+including Fiber's case-insensitive routing, trailing-slash handling, `HEAD` behavior and Go's `%v`
+value formatting. The following are known, deliberate differences:
+
+- `GET /` returns this deployment's service notice; upstream returns `ok`.
+- `/info` reports `arch: cloudflare/workers` and `version: dev` with empty `build`/`commit`, since
+  there are no build-time ldflags; the same `dev` version appears in MCP `initialize`
+  `serverInfo.version`.
+- No Basic Auth, `--url-prefix` or `--max-batch-push-count`; behavior matches upstream defaults
+  (auth off, no prefix, unlimited batch). Do not use this as a replacement for an upstream install
+  that relies on those flags.
+- Paths containing dot segments (`/a/../b`) are normalized by the Workers runtime before the worker
+  sees them, so they cannot be routed the way Fiber routes them.
+- Diagnostic text only: messages for malformed JSON bodies, some malformed XML tokens and non-JSON
+  APNs error bodies are approximations of Go's; status codes and response shapes match.
+- Duplicate keys inside an MCP JSON-RPC message are collapsed before validation, so a message that
+  repeats a field with an invalid value first and a valid value second is accepted here and rejected
+  upstream. `/register` bodies do preserve duplicate members.
+- Key order inside `data` payloads is stable here and randomized upstream (Go map iteration), and
+  Cloudflare supplies its own `Server`/`Date` headers.
+- Initialized MCP session IDs are remembered per worker instance and capped at 100k entries, where
+  upstream keeps an unbounded per-process map. This is only observable through sampling responses,
+  which this server never asks for.
 
 ## Local Setup
 

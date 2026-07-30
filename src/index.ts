@@ -1,4 +1,4 @@
-import { Context, Hono } from 'hono'
+import { Context, Hono, Next } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 
 type Bindings = {
@@ -8,9 +8,11 @@ type Bindings = {
 type CommonResp<T = unknown> = {
   code: number
   message: string
-  timestamp: number
   data?: T
+  timestamp: number
 }
+
+type JsonRpcId = string | number | null
 
 type PushMessage = {
   id: string
@@ -38,8 +40,50 @@ const INFO_VERSION = 'dev'
 const INFO_BUILD = ''
 const INFO_COMMIT = ''
 
-const KEY_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
-const GENERATED_KEY_LENGTH = 22
+const MCP_SERVER_NAME = 'Bark MCP Server'
+const MCP_SERVER_NAME_SPECIFIC = 'Bark MCP Server (Specific)'
+const MCP_LATEST_PROTOCOL_VERSION = '2025-11-25'
+const MCP_FALLBACK_PROTOCOL_VERSION = '2025-03-26'
+const MCP_VALID_PROTOCOL_VERSIONS = [MCP_LATEST_PROTOCOL_VERSION, '2025-06-18', '2025-03-26', '2024-11-05']
+const MCP_SESSION_ID_HEADER = 'Mcp-Session-Id'
+const MCP_SESSION_ID_PREFIX = 'mcp-session-'
+const MCP_TOOL_NAME = 'notify'
+// methods mcp-go routes but this server has no capability for
+const MCP_UNSUPPORTED_METHODS: Record<string, string> = Object.assign(Object.create(null), {
+  'logging/setLevel': 'logging not supported',
+  'resources/list': 'resources not supported',
+  'resources/templates/list': 'resources not supported',
+  'resources/read': 'resources not supported',
+  'prompts/list': 'prompts not supported',
+  'prompts/get': 'prompts not supported',
+  'tasks/get': 'tasks not supported',
+  'tasks/list': 'tasks not supported',
+  'tasks/result': 'tasks not supported',
+  'tasks/cancel': 'tasks not supported',
+  'completion/complete': 'completions not supported',
+})
+// the request struct and params type each method unmarshals into
+const MCP_PARAMS_TYPES: Record<string, [string, string]> = Object.assign(Object.create(null), {
+  initialize: ['InitializeRequest.params', 'mcp.InitializeParams'],
+  ping: ['PingRequest.Request.params', 'mcp.RequestParams'],
+  'tools/list': ['ListToolsRequest.PaginatedRequest.params', 'mcp.PaginatedParams'],
+  'tools/call': ['CallToolRequest.params', 'mcp.CallToolParams'],
+})
+// mirrors each StreamableHTTPServer's in-process activeSessions map: the generic
+// and the device specific endpoint are separate servers upstream
+const MCP_SESSION_LIMIT = 100000
+const mcpActiveSessions: Record<'generic' | 'specific', Set<string>> = {
+  generic: new Set<string>(),
+  specific: new Set<string>(),
+}
+
+const SHORTUUID_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+const SHORTUUID_PAD_LENGTH = 13
+const originalPaths = new WeakMap<Request, string>()
+const DEVICE_INFO_FIELDS = ['device_key', 'device_token', 'key', 'devicetoken'] as const
+
+const CONTENT_TYPE_JSON = 'application/json'
+const CONTENT_TYPE_TEXT = 'text/plain; charset=utf-8'
 
 let jwtCache: { token: string; iat: number; kid: string; teamId: string; pem: string } | null = null
 let privateKeyCache: { pem: string; key: CryptoKey } | null = null
@@ -49,84 +93,172 @@ type AppContext = Context<{ Bindings: Bindings }>
 
 app.onError((err, c) => {
   const status = err instanceof HTTPException ? err.status : 500
-  return c.json(failed(status, err.message), status)
+  return jsonResp(c, failed(status, err.message), status)
 })
 
-app.get('/', (c) =>
-  c.text(
+// Fiber answers unmatched requests with its JSON error handler: 405 when the same
+// path is registered under another method, 404 otherwise.
+app.notFound((c) => {
+  const detection = trimTrailingSlashes(rawPath(c.req.url))
+  let methodMismatch = false
+  if (detection === '/') {
+    // the root route is registered for GET and HEAD
+    methodMismatch = true
+  } else if (detection !== '') {
+    const segments = detection.slice(1).split('/')
+    // the 1..4 segment push routes cover every other method mismatch, and an
+    // empty segment never matches a Fiber route param
+    methodMismatch = segments.length <= 4 && segments.every((segment) => segment !== '')
+  }
+
+  if (methodMismatch) {
+    // methodExist appends every other method whose route matches the path
+    const allowed = (detection === '/' ? ['GET', 'HEAD'] : ['GET', 'HEAD', 'POST']).filter(
+      (method) => method !== c.req.method,
+    )
+    c.header('Allow', allowed.join(', '))
+    return jsonResp(c, failed(405, 'Method Not Allowed'), 405)
+  }
+  const original = originalPaths.get(c.req.raw) ?? rawPath(c.req.url)
+  return jsonResp(c, failed(404, `Cannot ${c.req.method} ${htmlEscapeString(original)}`), 404)
+})
+
+// Fiber's Get() also registers HEAD, so every GET route below answers HEAD too.
+
+// Hono percent-decodes the path before matching while Fiber matches the raw path,
+// so a fixed route only applies when its literal segment is really there.
+function fixedRoute(literal: string, handler: (c: AppContext) => Response | Promise<Response>) {
+  return async (c: AppContext, next: Next) => {
+    const first = rawPathSegments(c)[0] ?? ''
+    if (first.toLowerCase() !== literal) {
+      await next()
+      return
+    }
+    return handler(c)
+  }
+}
+
+// compatible with old requests (registered first, like the weight 100 route)
+app.on(['GET', 'HEAD'], '/register', fixedRoute('register', async (c) => doRegister(c, true)))
+
+// MCP over Streamable HTTP, must stay ahead of the legacy push routes
+app.all('/mcp', fixedRoute('mcp', async (c) => routeMcp(c, '')))
+app.all('/mcp/:device_key', fixedRoute('mcp', async (c) => routeMcp(c, rawPathSegments(c)[1] ?? '')))
+
+app.on(['GET', 'HEAD'], '/', (c) =>
+  textResp(
+    c,
     'This Bark App backend is provided for free by OwO Network, LLC. We do not collect any of your information. Our service is deployed on Cloudflare and powered by Cloudflare Workers for reliability. We do not limit request volume or frequency, so feel free to use it.'
   )
 )
 
-app.get('/ping', (c) => c.json(success('pong')))
+app.on(['GET', 'HEAD'], '/ping', fixedRoute('ping', (c) => jsonResp(c, success('pong'))))
 
-app.get('/healthz', (c) => c.text('ok'))
+app.on(['GET', 'HEAD'], '/healthz', fixedRoute('healthz', (c) => textResp(c, 'ok')))
 
-app.get('/info', async (c) => {
-  const devices = await countAll(c.env.DB)
-  return c.json({
-    version: INFO_VERSION,
-    build: INFO_BUILD,
-    arch: 'cloudflare/workers',
-    commit: INFO_COMMIT,
-    devices,
-  })
-})
-
-app.post('/register', async (c) => doRegister(c, false))
-app.get('/register', async (c) => doRegister(c, true))
-
-app.get('/register/:device_key', async (c) => {
-  const deviceKey = c.req.param('device_key')
-  if (deviceKey === '') {
-    return c.json(failed(400, 'device key is empty'), 400)
-  }
-
+app.on(
+  ['GET', 'HEAD'],
+  '/info',
+  fixedRoute('info', async (c) => {
+  let devices = 0
   try {
-    await deviceTokenByKey(c.env.DB, deviceKey)
-  } catch (err) {
-    return c.json(failed(400, String((err as Error).message)), 400)
+    devices = await countAll(c.env.DB)
+  } catch {
+    // upstream ignores the counting error and still returns the info object
   }
+    return jsonResp(c, {
+      version: INFO_VERSION,
+      build: INFO_BUILD,
+      arch: 'cloudflare/workers',
+      commit: INFO_COMMIT,
+      devices,
+    })
+  }),
+)
 
-  return c.json(success())
-})
+app.post('/push', fixedRoute('push', async (c) => routeDoPush(c, false)))
 
-app.post('/push', async (c) => routeDoPush(c))
+app.post('/register', fixedRoute('register', async (c) => doRegister(c, false)))
 
-// compatibility routes
-app.get('/:device_key/:title/:subtitle/:body', async (c) => routeDoPush(c))
-app.post('/:device_key/:title/:subtitle/:body', async (c) => routeDoPush(c))
+app.on(
+  ['GET', 'HEAD'],
+  '/register/:device_key',
+  fixedRoute('register', async (c) => {
+    const deviceKey = rawPathSegments(c)[1] ?? ''
+    if (deviceKey === '') {
+      return jsonResp(c, failed(400, 'device key is empty'), 400)
+    }
 
-app.get('/:device_key/:title/:body', async (c) => routeDoPush(c))
-app.post('/:device_key/:title/:body', async (c) => routeDoPush(c))
+    try {
+      await deviceTokenByKey(c.env.DB, deviceKey)
+    } catch (err) {
+      return jsonResp(c, failed(400, String((err as Error).message)), 400)
+    }
 
-app.get('/:device_key/:body', async (c) => routeDoPush(c))
-app.post('/:device_key/:body', async (c) => routeDoPush(c))
+    return jsonResp(c, success())
+  }),
+)
 
-app.get('/:device_key', async (c) => routeDoPush(c))
-app.post('/:device_key', async (c) => routeDoPush(c))
+// compatibility routes (the weight 1 routes, registered last)
+app.on(['GET', 'HEAD', 'POST'], '/:device_key', async (c) => routeDoPush(c, true))
+app.on(['GET', 'HEAD', 'POST'], '/:device_key/:body', async (c) => routeDoPush(c, true))
+app.on(['GET', 'HEAD', 'POST'], '/:device_key/:title/:body', async (c) => routeDoPush(c, true))
+app.on(['GET', 'HEAD', 'POST'], '/:device_key/:title/:subtitle/:body', async (c) => routeDoPush(c, true))
 
 async function doRegister(c: AppContext, compat: boolean) {
+  const prefix = compat ? 'request bind failed1' : 'request bind failed2'
+
   let params: Record<string, unknown>
-  try {
-    params = compat ? queryParams(c.req.url) : await bodyOrFormParams(c)
-  } catch (err) {
-    return c.json(failed(400, `request bind failed: ${(err as Error).message}`), 400)
+  // the schema decoder and encoding/json both match the tags case insensitively,
+  // encoding/xml matches the element's local name exactly
+  let caseInsensitive = true
+  // encoding/json decodes members in order, so duplicated keys are all seen
+  let rawMembers: JsonMember[] | null = null
+  if (compat) {
+    try {
+      params = queryParams(c.req.url, false, true)
+    } catch (err) {
+      return jsonResp(c, failed(400, `${prefix}: ${(err as Error).message}`), 400)
+    }
+  } else {
+    try {
+      const parsed = await fiberBodyParser(c, 'main.DeviceInfo')
+      params = parsed.params
+      caseInsensitive = parsed.kind !== 'xml'
+      rawMembers = parsed.members ?? null
+    } catch (err) {
+      return jsonResp(c, failed(400, `${prefix}: ${(err as Error).message}`), 400)
+    }
   }
 
-  const key = pickString(params, 'device_key') || pickString(params, 'key')
-  const token = pickString(params, 'device_token') || pickString(params, 'devicetoken')
+  const bound = bindDeviceInfo(params, caseInsensitive, rawMembers)
+  if (bound.err !== null) {
+    return jsonResp(c, failed(400, `${prefix}: ${bound.err.message}`), 400)
+  }
 
+  let deviceKey = bound.values.device_key
+  if (deviceKey === '' && bound.values.key !== '') {
+    deviceKey = bound.values.key
+  }
+
+  let token = bound.values.device_token
   if (token === '') {
-    return c.json(failed(400, 'device token is empty'), 400)
+    if (bound.values.devicetoken !== '') {
+      token = bound.values.devicetoken
+    } else {
+      return jsonResp(c, failed(400, 'device token is empty'), 400)
+    }
   }
-  if (token.length > 160) {
-    return c.json(failed(400, 'device token is invalid'), 400)
+
+  // DeviceToken length is variable, but should not be too long (Go counts bytes)
+  if (byteLength(token) > 160) {
+    return jsonResp(c, failed(400, 'device token is invalid'), 400)
   }
 
   try {
-    const newKey = await saveDeviceTokenByKey(c.env.DB, key, token)
-    return c.json(
+    const newKey = await saveDeviceTokenByKey(c.env.DB, deviceKey, token)
+    return jsonResp(
+      c,
       data({
         key: newKey,
         device_key: newKey,
@@ -134,55 +266,112 @@ async function doRegister(c: AppContext, compat: boolean) {
       }),
     )
   } catch (err) {
-    return c.json(failed(500, `device registration failed: ${(err as Error).message}`), 500)
+    return jsonResp(c, failed(500, `device registration failed: ${(err as Error).message}`), 500)
   }
 }
 
-async function routeDoPush(c: AppContext) {
-  if (isJsonContentType(c.req.header('content-type') ?? '')) {
-    return routeDoPushV2(c)
+// encoding/json matches field tags case insensitively and ignores JSON null,
+// and it reports the first offending key in body order.
+function bindDeviceInfo(
+  params: Record<string, unknown>,
+  caseInsensitive: boolean,
+  rawMembers: JsonMember[] | null,
+): { values: Record<string, string>; err: Error | null } {
+  const values: Record<string, string> = { device_key: '', device_token: '', key: '', devicetoken: '' }
+  let err: Error | null = null
+
+  const entries: [string, unknown][] =
+    rawMembers === null
+      ? Object.entries(params)
+      : rawMembers.map((member) => [member.key, member.value] as [string, unknown])
+
+  for (const [key, value] of entries) {
+    const field = matchDeviceInfoField(key, caseInsensitive)
+    if (field === null || value === null || value === undefined) {
+      continue
+    }
+    if (typeof value !== 'string') {
+      if (err === null) {
+        err = new Error(
+          `json: cannot unmarshal ${goJsonKind(value)} into Go struct field DeviceInfo.${field} of type string`,
+        )
+      }
+      continue
+    }
+    values[field] = value
   }
-  return routeDoPushV1(c)
+
+  return { values, err }
 }
 
-async function routeDoPushV1(c: AppContext) {
-  const params: Record<string, unknown> = {}
+function matchDeviceInfoField(key: string, caseInsensitive: boolean): string | null {
+  for (const field of DEVICE_INFO_FIELDS) {
+    if (field === key) {
+      return field
+    }
+  }
+  if (!caseInsensitive) {
+    return null
+  }
+  const lowered = key.toLowerCase()
+  for (const field of DEVICE_INFO_FIELDS) {
+    if (field === lowered) {
+      return field
+    }
+  }
+  return null
+}
 
-  Object.assign(params, queryParams(c.req.url))
+async function routeDoPush(c: AppContext, hasPathParams: boolean) {
+  if (isJsonPushContentType(c.req.header('content-type') ?? '')) {
+    return routeDoPushV2(c, hasPathParams)
+  }
+  return routeDoPushV1(c, hasPathParams)
+}
 
-  const bodyParams = await formParams(c)
-  Object.assign(params, bodyParams)
+async function routeDoPushV1(c: AppContext, hasPathParams: boolean) {
+  const params = nullObject()
 
+  // parse query args (medium priority)
+  assignParams(params, queryParams(c.req.url, true, false))
+
+  // parse post args and multipartForm values
+  assignParams(params, await formParams(c))
+
+  // parse url path (highest priority)
   try {
-    Object.assign(params, extractPathParams(c))
+    assignParams(params, extractUrlPathParams(c, hasPathParams))
   } catch (err) {
-    return c.json(failed(400, `url path parse failed: ${(err as Error).message}`), 400)
+    return jsonResp(c, failed(400, `url path parse failed: ${(err as Error).message}`), 400)
   }
 
   const [code, err] = await push(c.env.DB, params)
   if (err) {
-    c.status(code as 400 | 500)
-    return c.json(failed(code, err.message))
+    return jsonResp(c, failed(code, err.message), code)
   }
-  return c.json(success())
+  return jsonResp(c, success())
 }
 
-async function routeDoPushV2(c: AppContext) {
-  const params: Record<string, unknown> = {}
+async function routeDoPushV2(c: AppContext, hasPathParams: boolean) {
+  const params = nullObject()
 
+  // parse body
   try {
-    const json = await jsonParams(c)
-    Object.assign(params, json)
+    assignParams(params, (await fiberBodyParser(c, 'map[string]interface {}')).params)
   } catch (err) {
-    return c.json(failed(400, `request bind failed: ${(err as Error).message}`), 400)
+    if (!isUnprocessableEntity(err)) {
+      return jsonResp(c, failed(400, `request bind failed: ${(err as Error).message}`), 400)
+    }
   }
 
-  Object.assign(params, queryParams(c.req.url))
+  // parse query args (medium priority)
+  assignParams(params, queryParams(c.req.url, true, false))
 
+  // parse url path (highest priority)
   try {
-    Object.assign(params, extractPathParams(c))
+    assignParams(params, extractUrlPathParams(c, hasPathParams))
   } catch (err) {
-    return c.json(failed(400, `url path parse failed: ${(err as Error).message}`), 400)
+    return jsonResp(c, failed(400, `url path parse failed: ${(err as Error).message}`), 400)
   }
 
   let deviceKeys: string[] = []
@@ -191,9 +380,9 @@ async function routeDoPushV2(c: AppContext) {
     if (typeof rawDeviceKeys === 'string') {
       deviceKeys = rawDeviceKeys.split(',')
     } else if (Array.isArray(rawDeviceKeys)) {
-      deviceKeys = rawDeviceKeys.map((item) => String(item))
+      deviceKeys = rawDeviceKeys.map((item) => goFormatValue(item))
     } else {
-      return c.json(failed(400, 'invalid type for device_keys'), 400)
+      return jsonResp(c, failed(400, 'invalid type for device_keys'), 400)
     }
     delete params.device_keys
   }
@@ -201,32 +390,1091 @@ async function routeDoPushV2(c: AppContext) {
   if (deviceKeys.length === 0) {
     const [code, err] = await push(c.env.DB, params)
     if (err) {
-      c.status(code as 400 | 500)
-      return c.json(failed(code, err.message))
+      return jsonResp(c, failed(code, err.message), code)
     }
-    return c.json(success())
+    return jsonResp(c, success())
   }
 
   if (MAX_BATCH_PUSH_COUNT !== -1 && deviceKeys.length > MAX_BATCH_PUSH_COUNT) {
-    return c.json(failed(400, `batch push count exceeds the maximum limit: ${MAX_BATCH_PUSH_COUNT}`), 400)
+    return jsonResp(c, failed(400, `batch push count exceeds the maximum limit: ${MAX_BATCH_PUSH_COUNT}`), 400)
   }
 
   const result = await Promise.all(
     deviceKeys.map(async (deviceKey) => {
-      const nextParams = { ...params, device_key: deviceKey }
+      const nextParams = nullObject()
+      assignParams(nextParams, params)
+      nextParams.device_key = deviceKey
       const [code, err] = await push(c.env.DB, nextParams)
-      const item: Record<string, unknown> = {
-        code,
-        device_key: deviceKey,
-      }
+      const item: Record<string, unknown> = {}
       if (err) {
         item.message = err.message
       }
+      item.code = code
+      item.device_key = deviceKey
       return item
     }),
   )
 
-  return c.json(data(result))
+  return jsonResp(c, data(result))
+}
+
+async function routeMcp(c: AppContext, pathDeviceKey: string) {
+  if (c.req.method === 'GET') {
+    // SSE streaming is disabled, same as the upstream deployment path
+    return httpError(c, 'Streaming is disabled on this server', 405)
+  }
+  if (c.req.method === 'DELETE') {
+    // the stateless generating session manager has nothing to terminate
+    mcpSessionStore(pathDeviceKey === '').delete(c.req.header(MCP_SESSION_ID_HEADER) ?? '')
+    return c.body(null, 200)
+  }
+  if (c.req.method !== 'POST') {
+    // ServeHTTP falls through to http.NotFound for every other method
+    return httpError(c, '404 page not found', 404)
+  }
+
+  // Check content type
+  const mediaType = parseMediaType(c.req.header('content-type') ?? '')
+  if (mediaType !== 'application/json') {
+    return httpError(c, "Invalid content type: must be 'application/json'", 400)
+  }
+
+  const raw = await c.req.text()
+  let envelope: unknown
+  try {
+    envelope = JSON.parse(raw)
+  } catch {
+    return jsonRpcErrorResponse(c, null, -32700, 'request body is not valid json')
+  }
+  // strings are normalized, but numbers only matter where Go decodes them
+  envelope = sanitizeJsonValue(envelope, raw, false)
+  // the transport unmarshals into a fixed envelope struct, so anything that is
+  // not a JSON object (or null) fails to parse
+  if (envelope !== null && !isPlainObject(envelope)) {
+    return jsonRpcErrorResponse(c, null, -32700, 'request body is not valid json')
+  }
+  const message: Record<string, unknown> = isPlainObject(envelope) ? envelope : {}
+  const rawMethod = message.method
+  if (rawMethod !== undefined && rawMethod !== null && typeof rawMethod !== 'string') {
+    return jsonRpcErrorResponse(c, null, -32700, 'request body is not valid json')
+  }
+
+  const method = typeof rawMethod === 'string' ? rawMethod : ''
+  // the envelope keeps the raw id, so an explicit null still counts as present
+  const hasRawId = 'id' in message
+  const resultEmpty = isJsonEmpty(message.result)
+  const errorEmpty = isJsonEmpty(message.error)
+
+  // detect ping/empty responses, they skip session ID validation
+  if (method === '' && hasRawId && resultEmpty && errorEmpty) {
+    return c.body(null, 202)
+  }
+
+  // sampling responses are answered before the session is prepared
+  if (method === '' && hasRawId && (message.result !== undefined || message.error !== undefined)) {
+    return handleMcpSamplingResponse(c, raw, pathDeviceKey === '')
+  }
+
+  const isInitialize = method === 'initialize'
+  let sessionId = ''
+  if (isInitialize) {
+    sessionId = generateMcpSessionId()
+  } else {
+    sessionId = c.req.header(MCP_SESSION_ID_HEADER) ?? ''
+    if (!validateMcpSessionId(sessionId)) {
+      return httpError(c, 'Invalid session ID', 404)
+    }
+  }
+
+  const response = await handleMcpMessage(c, pathDeviceKey, message, raw)
+  if (!response) {
+    return c.body(null, 202)
+  }
+
+  const headers: Record<string, string> = { 'content-type': CONTENT_TYPE_JSON }
+  if (isInitialize && sessionId !== '') {
+    // send the session ID back to the client and register the session
+    headers[MCP_SESSION_ID_HEADER] = sessionId
+    rememberMcpSession(sessionId, pathDeviceKey === '')
+  }
+  return bodyResp(c, encodeJsonLine(response), 200, headers)
+}
+
+function handleMcpSamplingResponse(c: AppContext, raw: string, generic: boolean) {
+  const sessionId = c.req.header(MCP_SESSION_ID_HEADER) ?? ''
+  if (sessionId === '') {
+    return httpError(c, 'Missing session ID for sampling response', 400)
+  }
+  if (!validateMcpSessionId(sessionId)) {
+    return httpError(c, 'Invalid session ID', 404)
+  }
+  // the raw id is unmarshaled into an int64, so only an integer literal fits
+  if (!isInt64Literal(rawJsonMember(raw, 'id'))) {
+    return httpError(c, 'Invalid request ID in sampling response', 400)
+  }
+  if (!mcpSessionStore(generic).has(sessionId)) {
+    return httpError(c, 'No active session found for the given session ID', 404)
+  }
+  // this server never issues sampling requests, so nothing is ever pending
+  return httpError(c, 'No pending sampling request found for the given request ID', 400)
+}
+
+// every top level member as a (key, raw literal) pair in body order, so numeric
+// precision, notation and duplicated keys survive JSON.parse
+function rawJsonMembers(raw: string): [string, string][] {
+  const members: [string, string][] = []
+  let i = 0
+
+  const skipSpace = () => {
+    while (i < raw.length && /\s/.test(raw[i])) {
+      i += 1
+    }
+  }
+  const readString = (): string | null => {
+    const start = i
+    i += 1
+    while (i < raw.length) {
+      if (raw[i] === '\\') {
+        i += 2
+        continue
+      }
+      if (raw[i] === '"') {
+        i += 1
+        try {
+          return JSON.parse(raw.slice(start, i)) as string
+        } catch {
+          return null
+        }
+      }
+      i += 1
+    }
+    return null
+  }
+  const skipValue = (): boolean => {
+    skipSpace()
+    if (i >= raw.length) {
+      return false
+    }
+    const char = raw[i]
+    if (char === '"') {
+      return readString() !== null
+    }
+    if (char === '{' || char === '[') {
+      const stack: string[] = [char]
+      i += 1
+      while (i < raw.length && stack.length > 0) {
+        const inner = raw[i]
+        if (inner === '"') {
+          if (readString() === null) {
+            return false
+          }
+          continue
+        }
+        if (inner === '{' || inner === '[') {
+          stack.push(inner)
+        } else if (inner === '}' || inner === ']') {
+          stack.pop()
+        }
+        i += 1
+      }
+      return stack.length === 0
+    }
+    while (i < raw.length && !/[,}\]\s]/.test(raw[i])) {
+      i += 1
+    }
+    return true
+  }
+
+  skipSpace()
+  if (raw[i] !== '{') {
+    return members
+  }
+  i += 1
+
+  for (;;) {
+    skipSpace()
+    if (i >= raw.length || raw[i] === '}') {
+      return members
+    }
+    if (raw[i] !== '"') {
+      return members
+    }
+    const key = readString()
+    if (key === null) {
+      return members
+    }
+    skipSpace()
+    if (raw[i] !== ':') {
+      return members
+    }
+    i += 1
+    skipSpace()
+    const valueStart = i
+    if (!skipValue()) {
+      return members
+    }
+    members.push([key, raw.slice(valueStart, i).trim()])
+    skipSpace()
+    if (raw[i] === ',') {
+      i += 1
+      continue
+    }
+    return members
+  }
+}
+
+// the literal at a nested member path, following each level's raw text
+function rawJsonPath(raw: string, path: string[]): string | null {
+  let current: string | null = raw
+  for (const name of path) {
+    if (current === null) {
+      return null
+    }
+    current = rawJsonMember(current, name)
+  }
+  return current
+}
+
+// the literal a single top level member was written with
+function rawJsonMember(raw: string, name: string): string | null {
+  for (const [key, literal] of rawJsonMembers(raw)) {
+    if (key === name) {
+      return literal
+    }
+  }
+  return null
+}
+
+// every top level member in body order, so duplicated keys are all visible the
+// way encoding/json sees them
+function jsonTopLevelMembers(raw: string, checkNumbers: boolean): JsonMember[] {
+  const members: JsonMember[] = []
+  for (const [key, literal] of rawJsonMembers(raw)) {
+    let value: unknown
+    try {
+      value = JSON.parse(literal)
+    } catch {
+      return members
+    }
+    try {
+      value = sanitizeJsonValue(value, literal, checkNumbers)
+    } catch {
+      // leave the raw value in place, the type check reports it
+    }
+    members.push({ key, value })
+  }
+  return members
+}
+
+function isInt64Literal(literal: string | null): boolean {
+  if (literal === null) {
+    return false
+  }
+  if (literal === 'null') {
+    // unmarshalling null leaves the int64 at zero
+    return true
+  }
+  if (!/^-?[0-9]+$/.test(literal)) {
+    return false
+  }
+  const value = BigInt(literal)
+  return value >= -(2n ** 63n) && value <= 2n ** 63n - 1n
+}
+
+// The typed request each method unmarshals into: the params field itself plus
+// the fields inside params, checked in JSON encounter order like encoding/json.
+type McpFieldCheck = {
+  kind: 'object' | 'string' | 'array' | 'bool' | 'number'
+  field: string
+  type: string
+  children?: McpFieldChecks
+  // per element checks for arrays of structs
+  elements?: McpFieldChecks
+  // element type for arrays of primitives
+  elementKind?: 'string'
+}
+type McpFieldChecks = Record<string, McpFieldCheck>
+
+const MCP_PARAMS_FIELDS: Record<string, McpFieldChecks> = Object.assign(Object.create(null), {
+  // InitializeParams shadows the embedded Request.Params, so it has no _meta
+  initialize: {
+    protocolVersion: { kind: 'string', field: 'InitializeParams.params.protocolVersion', type: 'string' },
+    capabilities: {
+      kind: 'object',
+      field: 'InitializeParams.params.capabilities',
+      type: 'mcp.ClientCapabilities',
+      children: {
+        extensions: {
+          kind: 'object',
+          field: 'ClientCapabilities.params.capabilities.extensions',
+          type: 'map[string]interface {}',
+        },
+        experimental: {
+          kind: 'object',
+          field: 'ClientCapabilities.params.capabilities.experimental',
+          type: 'map[string]interface {}',
+        },
+        roots: {
+          kind: 'object',
+          field: 'ClientCapabilities.params.capabilities.roots',
+          type: 'struct { ListChanged bool "json:\\"listChanged,omitempty\\"" }',
+          children: {
+            listChanged: {
+              kind: 'bool',
+              field: '.params.capabilities.roots.listChanged',
+              type: 'bool',
+            },
+          },
+        },
+        sampling: {
+          kind: 'object',
+          field: 'ClientCapabilities.params.capabilities.sampling',
+          type: 'struct {}',
+        },
+        elicitation: {
+          kind: 'object',
+          field: 'ClientCapabilities.params.capabilities.elicitation',
+          type: 'mcp.ElicitationCapability',
+          children: {
+            form: {
+              kind: 'object',
+              field: 'ElicitationCapability.params.capabilities.elicitation.form',
+              type: 'struct {}',
+            },
+            url: {
+              kind: 'object',
+              field: 'ElicitationCapability.params.capabilities.elicitation.url',
+              type: 'struct {}',
+            },
+          },
+        },
+        tasks: {
+          kind: 'object',
+          field: 'ClientCapabilities.params.capabilities.tasks',
+          type: 'mcp.TasksCapability',
+          children: {
+            list: {
+              kind: 'object',
+              field: 'TasksCapability.params.capabilities.tasks.list',
+              type: 'struct {}',
+            },
+            cancel: {
+              kind: 'object',
+              field: 'TasksCapability.params.capabilities.tasks.cancel',
+              type: 'struct {}',
+            },
+            requests: {
+              kind: 'object',
+              field: 'TasksCapability.params.capabilities.tasks.requests',
+              type: 'mcp.TaskRequestsCapability',
+              children: {
+                tools: {
+                  kind: 'object',
+                  field: 'TaskRequestsCapability.params.capabilities.tasks.requests.tools',
+                  type: 'struct { Call *struct {} "json:\\"call,omitempty\\"" }',
+                  children: {
+                    call: {
+                      kind: 'object',
+                      field: '.params.capabilities.tasks.requests.tools.call',
+                      type: 'struct {}',
+                    },
+                  },
+                },
+                sampling: {
+                  kind: 'object',
+                  field: 'TaskRequestsCapability.params.capabilities.tasks.requests.sampling',
+                  type: 'struct { CreateMessage *struct {} "json:\\"createMessage,omitempty\\"" }',
+                  children: {
+                    createMessage: {
+                      kind: 'object',
+                      field: '.params.capabilities.tasks.requests.sampling.createMessage',
+                      type: 'struct {}',
+                    },
+                  },
+                },
+                elicitation: {
+                  kind: 'object',
+                  field: 'TaskRequestsCapability.params.capabilities.tasks.requests.elicitation',
+                  type: 'struct { Create *struct {} "json:\\"create,omitempty\\"" }',
+                  children: {
+                    create: {
+                      kind: 'object',
+                      field: '.params.capabilities.tasks.requests.elicitation.create',
+                      type: 'struct {}',
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    clientInfo: {
+      kind: 'object',
+      field: 'InitializeParams.params.clientInfo',
+      type: 'mcp.Implementation',
+      children: {
+        name: { kind: 'string', field: 'Implementation.params.clientInfo.name', type: 'string' },
+        version: { kind: 'string', field: 'Implementation.params.clientInfo.version', type: 'string' },
+        title: { kind: 'string', field: 'Implementation.params.clientInfo.title', type: 'string' },
+        description: {
+          kind: 'string',
+          field: 'Implementation.params.clientInfo.description',
+          type: 'string',
+        },
+        websiteUrl: {
+          kind: 'string',
+          field: 'Implementation.params.clientInfo.websiteUrl',
+          type: 'string',
+        },
+        icons: {
+          kind: 'array',
+          field: 'Implementation.params.clientInfo.icons',
+          type: '[]mcp.Icon',
+          elements: {
+            src: { kind: 'string', field: 'Icon.params.clientInfo.icons.src', type: 'string' },
+            mimeType: { kind: 'string', field: 'Icon.params.clientInfo.icons.mimeType', type: 'string' },
+            sizes: {
+              kind: 'array',
+              field: 'Icon.params.clientInfo.icons.sizes',
+              type: '[]string',
+              elementKind: 'string',
+            },
+          },
+        },
+      },
+    },
+  },
+  ping: {
+    _meta: {
+      kind: 'object',
+      field: 'RequestParams.Request.params._meta',
+      type: 'map[string]interface {}',
+    },
+  },
+  'tools/list': {
+    cursor: {
+      kind: 'string',
+      field: 'PaginatedParams.PaginatedRequest.params.cursor',
+      type: 'mcp.Cursor',
+    },
+    _meta: {
+      kind: 'object',
+      field: 'PaginatedParams.PaginatedRequest.params._meta',
+      type: 'map[string]interface {}',
+    },
+  },
+  'tools/call': {
+    name: { kind: 'string', field: 'CallToolParams.params.name', type: 'string' },
+    _meta: {
+      kind: 'object',
+      field: 'CallToolParams.params._meta',
+      type: 'map[string]interface {}',
+    },
+    task: {
+      kind: 'object',
+      field: 'CallToolParams.params.task',
+      type: 'mcp.TaskParams',
+      children: {
+        // the literal is range checked in mcpCallTool
+        ttl: { kind: 'number', field: 'TaskParams.params.task.ttl', type: 'int64' },
+      },
+    },
+  },
+})
+
+// the params fields Go decodes into interface values, where a float it cannot
+// represent fails the request
+function mcpOverflowField(
+  method: string,
+  params: Record<string, unknown>,
+): { field: string; path: string[] } | null {
+  // InitializeParams shadows the embedded Request.Params, so it has no _meta
+  const metaOwner =
+    method === 'tools/call'
+      ? 'CallToolParams.params._meta'
+      : method === 'tools/list'
+        ? 'PaginatedParams.PaginatedRequest.params._meta'
+        : method === 'ping'
+          ? 'RequestParams.Request.params._meta'
+          : null
+  if (metaOwner !== null && hasNonFiniteNumber(params._meta)) {
+    return { field: metaOwner, path: ['params', '_meta'] }
+  }
+
+  // capabilities only exists on initialize
+  if (method === 'initialize') {
+    const capabilities = params.capabilities
+    if (isPlainObject(capabilities)) {
+      if (hasNonFiniteNumber(capabilities.extensions)) {
+        return {
+          field: 'ClientCapabilities.params.capabilities.extensions',
+          path: ['params', 'capabilities', 'extensions'],
+        }
+      }
+      if (hasNonFiniteNumber(capabilities.experimental)) {
+        return {
+          field: 'ClientCapabilities.params.capabilities.experimental',
+          path: ['params', 'capabilities', 'experimental'],
+        }
+      }
+    }
+  }
+  return null
+}
+
+function validateMcpParams(method: string, params: Record<string, unknown>): string | null {
+  const checks = Object.hasOwn(MCP_PARAMS_FIELDS, method) ? MCP_PARAMS_FIELDS[method] : undefined
+  if (checks === undefined) {
+    return null
+  }
+  return validateMcpFields(params, checks)
+}
+
+function validateMcpFields(params: Record<string, unknown>, checks: McpFieldChecks): string | null {
+  for (const key of Object.keys(params)) {
+    const check = Object.hasOwn(checks, key) ? checks[key] : undefined
+    if (check === undefined) {
+      // encoding/json ignores unknown fields
+      continue
+    }
+    const value = params[key]
+    if (value === null || value === undefined) {
+      // JSON null leaves the field untouched
+      continue
+    }
+    if (check.kind === 'array') {
+      if (!Array.isArray(value)) {
+        return `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
+      }
+      if (check.elementKind === 'string') {
+        for (const element of value) {
+          if (element !== null && element !== undefined && typeof element !== 'string') {
+            return `json: cannot unmarshal ${goJsonKind(element)} into Go struct field ${check.field} of type string`
+          }
+        }
+      }
+      if (check.elements !== undefined) {
+        for (const element of value) {
+          if (element === null || element === undefined) {
+            continue
+          }
+          if (!isPlainObject(element)) {
+            return `json: cannot unmarshal ${goJsonKind(element)} into Go struct field ${check.field} of type ${check.type.replace(/^\[\]/, '')}`
+          }
+          const nested = validateMcpFields(element, check.elements)
+          if (nested !== null) {
+            return nested
+          }
+        }
+      }
+      continue
+    }
+    if (check.kind === 'bool') {
+      if (typeof value !== 'boolean') {
+        return `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
+      }
+      continue
+    }
+    if (check.kind === 'number') {
+      if (typeof value !== 'number') {
+        return `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
+      }
+      continue
+    }
+    if (check.kind === 'object') {
+      if (!isPlainObject(value)) {
+        return `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
+      }
+      if (check.children !== undefined) {
+        const nested = validateMcpFields(value, check.children)
+        if (nested !== null) {
+          return nested
+        }
+      }
+      continue
+    }
+    if (typeof value !== 'string') {
+      return `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
+    }
+  }
+  return null
+}
+
+async function handleMcpMessage(
+  c: AppContext,
+  pathDeviceKey: string,
+  message: Record<string, unknown>,
+  raw: string,
+): Promise<Record<string, unknown> | null> {
+  const id = (message.id ?? null) as JsonRpcId
+
+  // the base message decodes the ID into an any, so a number Go cannot represent
+  // fails the whole message
+  if (hasNonFiniteNumber(message.id)) {
+    return jsonRpcError(null, -32700, 'Failed to parse message')
+  }
+
+  // the base message unmarshals jsonrpc into a string field
+  if (message.jsonrpc !== undefined && message.jsonrpc !== null && typeof message.jsonrpc !== 'string') {
+    return jsonRpcError(null, -32700, 'Failed to parse message')
+  }
+
+  // Check for valid JSONRPC version
+  if (message.jsonrpc !== '2.0') {
+    return jsonRpcError(id, -32600, 'Invalid JSON-RPC version')
+  }
+
+  // notifications carry no ID and get no reply
+  if (message.id === undefined || message.id === null) {
+    if (message.params !== undefined && message.params !== null && !isPlainObject(message.params)) {
+      return jsonRpcError(null, -32700, 'Failed to parse notification')
+    }
+    return null
+  }
+
+  // a response to a request sent by the server
+  if (message.result !== undefined && message.result !== null) {
+    return null
+  }
+
+  const method = typeof message.method === 'string' ? message.method : ''
+
+  const unsupported = Object.hasOwn(MCP_UNSUPPORTED_METHODS, method) ? MCP_UNSUPPORTED_METHODS[method] : undefined
+  if (unsupported !== undefined) {
+    return jsonRpcError(id, -32601, unsupported)
+  }
+
+  const paramsTypes = Object.hasOwn(MCP_PARAMS_TYPES, method) ? MCP_PARAMS_TYPES[method] : undefined
+  if (paramsTypes === undefined) {
+    return jsonRpcError(id, -32601, `Method ${method} not found`)
+  }
+
+  // the method-specific request type is unmarshaled before dispatch
+  const rawParams = message.params
+  if (rawParams !== undefined && rawParams !== null && !isPlainObject(rawParams)) {
+    const [fieldPath, paramsType] = paramsTypes
+    return jsonRpcError(
+      id,
+      -32600,
+      unparsableMessage(
+        method,
+        `json: cannot unmarshal ${goJsonKind(rawParams)} into Go struct field ${fieldPath} of type ${paramsType}`,
+      ),
+    )
+  }
+  const params = isPlainObject(rawParams) ? rawParams : {}
+  const generic = pathDeviceKey === ''
+
+  const fieldError = validateMcpParams(method, params)
+  if (fieldError !== null) {
+    return jsonRpcError(id, -32600, unparsableMessage(method, fieldError))
+  }
+
+  // extensions, experimental and _meta decode into maps of any
+  const overflow = mcpOverflowField(method, params)
+  if (overflow !== null) {
+    const scoped = rawJsonPath(raw, overflow.path) ?? raw
+    return jsonRpcError(
+      id,
+      -32600,
+      unparsableMessage(
+        method,
+        `json: cannot unmarshal number ${overflowingNumberLiteral(scoped)} into Go struct field ${overflow.field} of type float64`,
+      ),
+    )
+  }
+
+  switch (method) {
+    case 'initialize': {
+      return jsonRpcResult(id, {
+        protocolVersion: negotiateMcpProtocolVersion(params.protocolVersion),
+        capabilities: { tools: { listChanged: true } },
+        serverInfo: {
+          name: generic ? MCP_SERVER_NAME : MCP_SERVER_NAME_SPECIFIC,
+          version: INFO_VERSION,
+        },
+      })
+    }
+    case 'ping':
+      return jsonRpcResult(id, {})
+    case 'tools/list':
+      return mcpListTools(id, params, generic)
+    case 'tools/call':
+      return mcpCallTool(c, pathDeviceKey, id, params, raw)
+    default:
+      return jsonRpcError(id, -32601, `Method ${method} not found`)
+  }
+}
+
+function mcpListTools(id: JsonRpcId, params: Record<string, unknown>, generic: boolean): Record<string, unknown> {
+  const rawCursor = params.cursor
+  const cursor = typeof rawCursor === 'string' ? rawCursor : ''
+  let after = ''
+  if (cursor !== '') {
+    const decoded = goStdBase64Decode(cursor)
+    if (typeof decoded !== 'string') {
+      return jsonRpcError(id, -32602, `illegal base64 data at input byte ${decoded.at}`)
+    }
+    after = decoded
+  }
+
+  const tools = cursor === '' || MCP_TOOL_NAME > after ? [mcpNotifyTool(generic)] : []
+  return jsonRpcResult(id, { tools })
+}
+
+async function mcpCallTool(
+  c: AppContext,
+  pathDeviceKey: string,
+  id: JsonRpcId,
+  params: Record<string, unknown>,
+  raw: string,
+): Promise<Record<string, unknown>> {
+  // task.ttl is an int64, so only an in-range integer literal decodes
+  const ttlLiteral = rawJsonPath(raw, ['params', 'task', 'ttl'])
+  if (ttlLiteral !== null && ttlLiteral !== 'null' && !isInt64Literal(ttlLiteral)) {
+    return jsonRpcError(
+      id,
+      -32600,
+      unparsableMessage(
+        'tools/call',
+        `json: cannot unmarshal number ${ttlLiteral} into Go struct field TaskParams.params.task.ttl of type int64`,
+      ),
+    )
+  }
+  // Arguments decodes into an any, so an unrepresentable float fails the request
+  if (hasNonFiniteNumber(params.arguments)) {
+    return jsonRpcError(
+      id,
+      -32600,
+      unparsableMessage(
+        'tools/call',
+        `json: cannot unmarshal number ${overflowingNumberLiteral(rawJsonPath(raw, ['params', 'arguments']) ?? raw)} into Go struct field CallToolParams.params.arguments of type float64`,
+      ),
+    )
+  }
+
+  const rawName = params.name
+  const name = typeof rawName === 'string' ? rawName : ''
+  if (name !== MCP_TOOL_NAME) {
+    return jsonRpcError(id, -32602, `tool '${name}' not found: tool not found`)
+  }
+
+  if (!isPlainObject(params.arguments)) {
+    return jsonRpcResult(id, mcpToolError('Invalid arguments format'))
+  }
+  const args = nullObject()
+  assignParams(args, params.arguments)
+
+  // Resolve device_key: tool args > context (from URL)
+  let deviceKey = typeof args.device_key === 'string' ? args.device_key : ''
+  if (pathDeviceKey !== '') {
+    deviceKey = pathDeviceKey
+  }
+  if (deviceKey === '') {
+    return jsonRpcResult(id, mcpToolError('device_key is required'))
+  }
+  args.device_key = deviceKey
+
+  let code = 0
+  let err: Error | null = null
+  try {
+    ;[code, err] = await push(c.env.DB, args)
+  } catch (panic) {
+    // WithRecovery turns a handler panic into a JSON-RPC internal error
+    return jsonRpcError(
+      id,
+      -32603,
+      `panic recovered in ${MCP_TOOL_NAME} tool handler: ${(panic as Error).message}`,
+    )
+  }
+
+  if (err) {
+    return jsonRpcResult(id, mcpToolError(`Failed to send notification: ${err.message} (code ${code})`))
+  }
+  return jsonRpcResult(id, {
+    content: [{ type: 'text', text: 'Notification sent successfully' }],
+  })
+}
+
+// Keys are emitted in the order Go's map marshaling produces (sorted), so the
+// serialized tool matches mcp-go byte for byte.
+function mcpNotifyTool(includeDeviceKey: boolean): Record<string, unknown> {
+  const properties: Record<string, unknown> = {
+    badge: { description: 'Badge number', type: 'number' },
+    body: { description: 'Notification content', type: 'string' },
+    call: { description: "Set to '1' to repeat the notification ringtone", type: 'string' },
+    copy: { description: 'Text to copy on copy action', type: 'string' },
+  }
+  if (includeDeviceKey) {
+    properties.device_key = { description: 'Device Key', type: 'string' }
+  }
+  Object.assign(properties, {
+    group: { description: 'Notification group', type: 'string' },
+    icon: { description: 'Notification icon URL', type: 'string' },
+    image: { description: 'Notification image URL', type: 'string' },
+    isArchive: {
+      description: "Set to '1' to save the notification or any other value to skip saving",
+      type: 'string',
+    },
+    level: {
+      description: 'Notification level',
+      enum: ['critical', 'active', 'timeSensitive', 'passive'],
+      type: 'string',
+    },
+    markdown: { description: 'Basic Markdown notification content. Overrides body.', type: 'string' },
+    sound: { description: 'Notification sound', type: 'string' },
+    subtitle: { description: 'Notification subtitle', type: 'string' },
+    title: { description: 'Notification title', type: 'string' },
+    ttl: {
+      description: 'Time to live in seconds for archived messages; expired items are automatically deleted',
+      type: 'number',
+    },
+    url: { description: 'Click action URL', type: 'string' },
+    volume: {
+      default: 5,
+      description: 'Alert volume for important notification',
+      maximum: 10,
+      minimum: 0,
+      type: 'number',
+    },
+  })
+
+  return {
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    description: 'Send a notification to a device via Bark',
+    inputSchema: {
+      properties,
+      required: includeDeviceKey ? ['device_key'] : [],
+      type: 'object',
+    },
+    name: MCP_TOOL_NAME,
+  }
+}
+
+function mcpToolError(text: string): Record<string, unknown> {
+  return {
+    content: [{ type: 'text', text }],
+    isError: true,
+  }
+}
+
+function unparsableMessage(method: string, reason: string): string {
+  return `unparsable ${method} request: ${reason}`
+}
+
+function negotiateMcpProtocolVersion(requested: unknown): string {
+  const version = typeof requested === 'string' && requested !== '' ? requested : MCP_FALLBACK_PROTOCOL_VERSION
+  return MCP_VALID_PROTOCOL_VERSIONS.includes(version) ? version : MCP_LATEST_PROTOCOL_VERSION
+}
+
+function generateMcpSessionId(): string {
+  return `${MCP_SESSION_ID_PREFIX}${crypto.randomUUID()}`
+}
+
+function mcpSessionStore(generic: boolean): Set<string> {
+  return generic ? mcpActiveSessions.generic : mcpActiveSessions.specific
+}
+
+function rememberMcpSession(sessionId: string, generic: boolean): void {
+  const store = mcpSessionStore(generic)
+  if (store.size >= MCP_SESSION_LIMIT) {
+    const oldest = store.values().next()
+    if (!oldest.done) {
+      store.delete(oldest.value)
+    }
+  }
+  store.add(sessionId)
+}
+
+// StatelessGeneratingSessionIdManager only validates the format, not existence
+function validateMcpSessionId(sessionId: string): boolean {
+  if (!sessionId.startsWith(MCP_SESSION_ID_PREFIX)) {
+    return false
+  }
+  return isParsableUuid(sessionId.slice(MCP_SESSION_ID_PREFIX.length))
+}
+
+// mirrors the shapes google/uuid.Parse accepts, including its lenient 38 byte form
+function isParsableUuid(value: string): boolean {
+  let candidate = value
+  if (candidate.length === 45) {
+    if (candidate.slice(0, 9).toLowerCase() !== 'urn:uuid:') {
+      return false
+    }
+    candidate = candidate.slice(9)
+  } else if (candidate.length === 38) {
+    // Parse only strips the first byte and ignores the last one
+    candidate = candidate.slice(1, 37)
+  }
+  if (candidate.length === 36) {
+    return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(candidate)
+  }
+  if (candidate.length === 32) {
+    return /^[0-9a-fA-F]{32}$/.test(candidate)
+  }
+  return false
+}
+
+// isJSONEmpty: absent, null, {} and [] all count as empty
+function isJsonEmpty(value: unknown): boolean {
+  if (value === undefined || value === null) {
+    return true
+  }
+  if (Array.isArray(value)) {
+    return value.length === 0
+  }
+  return isPlainObject(value) && Object.keys(value).length === 0
+}
+
+// base64.StdEncoding.DecodeString, a port of decodeQuantum so CorruptInputError
+// offsets land exactly where Go reports them
+function goStdBase64Decode(src: string): string | { at: number } {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  const bytes: number[] = []
+  let si = 0
+
+  while (si < src.length) {
+    const dbuf = [0, 0, 0, 0]
+    let dlen = 4
+    let failed: { at: number } | null = null
+
+    for (let j = 0; j < 4; j += 1) {
+      if (si === src.length) {
+        if (j === 0) {
+          // the quantum ended on a boundary
+          dlen = 0
+          break
+        }
+        // StdEncoding is padded, so a short quantum is corrupt
+        failed = { at: si - j }
+        break
+      }
+
+      const char = src[si]
+      si += 1
+      const index = alphabet.indexOf(char)
+      if (index !== -1) {
+        dbuf[j] = index
+        continue
+      }
+      if (char === '\n' || char === '\r') {
+        j -= 1
+        continue
+      }
+      if (char !== '=') {
+        failed = { at: si - 1 }
+        break
+      }
+
+      // padding
+      if (j === 0 || j === 1) {
+        failed = { at: si - 1 }
+        break
+      }
+      if (j === 2) {
+        while (si < src.length && (src[si] === '\n' || src[si] === '\r')) {
+          si += 1
+        }
+        if (si === src.length) {
+          failed = { at: src.length }
+          break
+        }
+        if (src[si] !== '=') {
+          failed = { at: si - 1 }
+          break
+        }
+        si += 1
+      }
+      while (si < src.length && (src[si] === '\n' || src[si] === '\r')) {
+        si += 1
+      }
+      if (si < src.length) {
+        // trailing garbage
+        failed = { at: si }
+        break
+      }
+      dlen = j
+      break
+    }
+
+    if (failed !== null) {
+      return failed
+    }
+    if (dlen === 0) {
+      break
+    }
+
+    const value = (dbuf[0] << 18) | (dbuf[1] << 12) | (dbuf[2] << 6) | dbuf[3]
+    if (dlen >= 2) {
+      bytes.push((value >> 16) & 0xff)
+    }
+    if (dlen >= 3) {
+      bytes.push((value >> 8) & 0xff)
+    }
+    if (dlen === 4) {
+      bytes.push(value & 0xff)
+    }
+  }
+
+  return new TextDecoder().decode(new Uint8Array(bytes))
+}
+
+function jsonRpcResult(id: JsonRpcId, result: unknown): Record<string, unknown> {
+  return { jsonrpc: '2.0', id, result }
+}
+
+function jsonRpcError(id: JsonRpcId, code: number, message: string): Record<string, unknown> {
+  return { jsonrpc: '2.0', id, error: { code, message } }
+}
+
+// writeJSONRPCError always answers 400
+function jsonRpcErrorResponse(c: AppContext, id: JsonRpcId, code: number, message: string) {
+  return bodyResp(c, encodeJsonLine(jsonRpcError(id, code, message)), 400, { 'content-type': CONTENT_TYPE_JSON })
+}
+
+// modeled after net/http's http.Error
+function httpError(c: AppContext, message: string, status: 400 | 404 | 405) {
+  return bodyResp(c, `${message}\n`, status, {
+    'content-type': CONTENT_TYPE_TEXT,
+    'x-content-type-options': 'nosniff',
+  })
+}
+
+function encodeJsonLine(value: unknown): string {
+  return `${marshalJson(value)}\n`
+}
+
+// both jsoniter and encoding/json escape <, >, & and the line separators
+function marshalJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}
+
+// Fiber's c.JSON uses application/json with no charset and no trailing newline
+function jsonResp(c: AppContext, value: unknown, status = 200) {
+  return bodyResp(c, marshalJson(value), status, { 'content-type': CONTENT_TYPE_JSON })
+}
+
+// c.SendString leaves fasthttp's default content type in place
+function textResp(c: AppContext, value: string, status = 200) {
+  return bodyResp(c, value, status, { 'content-type': CONTENT_TYPE_TEXT })
+}
+
+// fasthttp always reports the Content-Length of the body it would have sent,
+// which matters for HEAD requests where the body itself is dropped
+function bodyResp(c: AppContext, body: string, status: number, headers: Record<string, string>) {
+  return c.body(body, status as 200, { ...headers, 'content-length': String(byteLength(body)) })
 }
 
 async function push(db: D1Database, params: Record<string, unknown>): Promise<[number, Error | null]> {
@@ -238,7 +1486,7 @@ async function push(db: D1Database, params: Record<string, unknown>): Promise<[n
     title: '',
     body: '',
     sound: '1107',
-    extParams: {},
+    extParams: nullObject(),
   }
 
   for (const [key, value] of Object.entries(params)) {
@@ -296,7 +1544,11 @@ async function push(db: D1Database, params: Record<string, unknown>): Promise<[n
 
   const apnsResp = await pushToApns(msg)
   if (apnsResp.status === 410 || (apnsResp.status === 400 && apnsResp.reason.includes('BadDeviceToken'))) {
-    await clearDeviceTokenByKey(db, msg.deviceKey)
+    try {
+      await clearDeviceTokenByKey(db, msg.deviceKey)
+    } catch {
+      // upstream ignores the error while clearing an invalid token
+    }
   }
 
   if (apnsResp.error) {
@@ -335,7 +1587,7 @@ async function pushToApns(msg: PushMessage): Promise<{ status: number; reason: s
     'apns-topic': APNS_TOPIC,
     'apns-push-type': pushIsDelete ? 'background' : 'alert',
     'apns-expiration': String(Math.floor(Date.now() / 1000) + 24 * 60 * 60),
-    'content-type': 'application/json',
+    'content-type': 'application/json; charset=utf-8',
   }
   if (msg.id !== '') {
     headers['apns-collapse-id'] = msg.id
@@ -377,15 +1629,14 @@ async function pushToApns(msg: PushMessage): Promise<{ status: number; reason: s
 }
 
 function buildApnsPayload(msg: PushMessage, deleteMode: boolean): Record<string, unknown> {
-  const payload: Record<string, unknown> = {}
-  const aps: Record<string, unknown> = {
-    'mutable-content': 1,
-  }
+  const payload = nullObject()
+  const aps = nullObject()
+  aps['mutable-content'] = 1
 
   if (deleteMode) {
     aps['content-available'] = 1
   } else {
-    const alert: Record<string, string> = {}
+    const alert = nullObject()
     if (msg.title !== '') {
       alert.title = msg.title
     }
@@ -395,22 +1646,26 @@ function buildApnsPayload(msg: PushMessage, deleteMode: boolean): Record<string,
     if (msg.body !== '') {
       alert.body = msg.body
     }
-    if (Object.keys(alert).length > 0) {
-      aps.alert = alert
-    }
+    aps.alert = alert
 
     aps.sound = msg.sound
     aps.category = 'myNotificationCategory'
 
-    const group = msg.extParams.group
-    if (group !== undefined) {
-      aps['thread-id'] = String(group)
+    if ('group' in msg.extParams) {
+      const group = msg.extParams.group
+      if (typeof group !== 'string') {
+        // upstream asserts group.(string) and the panic surfaces as a 500
+        throw new Error(`interface conversion: interface {} is ${goTypeName(group)}, not string`)
+      }
+      if (group !== '') {
+        aps['thread-id'] = group
+      }
     }
   }
 
   payload.aps = aps
   for (const [key, value] of Object.entries(msg.extParams)) {
-    payload[key.toLowerCase()] = String(value)
+    payload[key.toLowerCase()] = goFormatValue(value)
   }
   return payload
 }
@@ -540,138 +1795,1114 @@ async function clearDeviceTokenByKey(db: D1Database, key: string): Promise<void>
   await db.prepare('UPDATE devices SET device_token = ?1, updated_at = ?2 WHERE device_key = ?3').bind('', now, key).run()
 }
 
+// shortuuid.New(): a UUIDv4 encoded with the base57 alphabet, padded to 22 chars
 function generateDeviceKey(): string {
-  const bytes = new Uint8Array(GENERATED_KEY_LENGTH)
+  const bytes = new Uint8Array(16)
   crypto.getRandomValues(bytes)
-  let key = ''
-  for (const value of bytes) {
-    key += KEY_ALPHABET[value % KEY_ALPHABET.length]
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+
+  let num = 0n
+  for (const byte of bytes) {
+    num = (num << 8n) | BigInt(byte)
   }
-  return key
+
+  const base = BigInt(SHORTUUID_ALPHABET.length)
+  let key = ''
+  while (num > 0n) {
+    key += SHORTUUID_ALPHABET[Number(num % base)]
+    num /= base
+  }
+  return key.padEnd(SHORTUUID_PAD_LENGTH, SHORTUUID_ALPHABET[0])
 }
 
-function queryParams(requestUrl: string): Record<string, unknown> {
+function queryParams(
+  requestUrl: string,
+  lowercaseKeys: boolean,
+  checkBrackets: boolean,
+): Record<string, unknown> {
   const url = new URL(requestUrl)
-  const out: Record<string, unknown> = {}
+  const out = nullObject()
   for (const [key, value] of url.searchParams.entries()) {
-    out[key.toLowerCase()] = value
+    if (checkBrackets) {
+      assertBalancedBrackets(key)
+    }
+    out[lowercaseKeys ? key.toLowerCase() : key] = value
   }
   return out
 }
 
+// fasthttp only fills PostArgs / MultipartForm for the matching content types,
+// and it compares the raw header value case sensitively.
 async function formParams(c: AppContext): Promise<Record<string, unknown>> {
   if (c.req.method === 'GET' || c.req.method === 'HEAD') {
     return {}
   }
 
-  const contentType = (c.req.header('content-type') ?? '').toLowerCase()
-  if (contentType.includes('multipart/form-data')) {
-    try {
-      const body = await c.req.parseBody({ all: true })
-      const out: Record<string, unknown> = {}
-      for (const [key, value] of Object.entries(body)) {
-        if (Array.isArray(value)) {
-          if (value.length > 0 && typeof value[0] === 'string') {
-            out[key] = value[0]
-          }
-          continue
-        }
-        if (typeof value === 'string') {
-          out[key] = value
-        }
-      }
-      return out
-    } catch {
-      return {}
-    }
+  const contentType = c.req.header('content-type') ?? ''
+  if (contentType.startsWith('multipart/form-data')) {
+    // route_push takes form.Value[key][0]
+    return multipartParams(c, 'first')
   }
 
-  const raw = await c.req.text()
-  if (raw.trim() === '') {
+  if (!contentType.startsWith('application/x-www-form-urlencoded')) {
     return {}
   }
 
-  const out: Record<string, unknown> = {}
+  return urlEncodedParams(await c.req.text(), true, false)
+}
+
+async function multipartParams(c: AppContext, pick: 'first' | 'last'): Promise<Record<string, unknown>> {
+  try {
+    const body = await c.req.parseBody({ all: true })
+    const out = nullObject()
+    for (const [key, value] of Object.entries(body)) {
+      if (Array.isArray(value)) {
+        const strings = value.filter((item): item is string => typeof item === 'string')
+        if (strings.length > 0) {
+          out[key] = pick === 'first' ? strings[0] : strings[strings.length - 1]
+        }
+        continue
+      }
+      if (typeof value === 'string') {
+        out[key] = value
+      }
+    }
+    return out
+  } catch {
+    return nullObject()
+  }
+}
+
+function urlEncodedParams(raw: string, lowercaseKeys: boolean, checkBrackets: boolean): Record<string, unknown> {
+  const out = nullObject()
+  if (raw.trim() === '') {
+    return out
+  }
   for (const [key, value] of new URLSearchParams(raw).entries()) {
-    out[key] = value
+    if (checkBrackets) {
+      assertBalancedBrackets(key)
+    }
+    out[lowercaseKeys ? key.toLowerCase() : key] = value
   }
   return out
 }
 
-async function jsonParams(c: AppContext): Promise<Record<string, unknown>> {
-  const raw = await c.req.text()
-  if (raw.trim() === '') {
-    return {}
+// parseParamSquareBrackets rejects keys whose brackets do not balance
+function assertBalancedBrackets(key: string): void {
+  if (!key.includes('[')) {
+    // parseParamSquareBrackets is only called for bracket notation keys
+    return
+  }
+  let open = 0
+  for (const char of key) {
+    if (char === '[') {
+      open += 1
+    } else if (char === ']') {
+      open -= 1
+      if (open < 0) {
+        throw new Error('unmatched brackets')
+      }
+    }
+  }
+  if (open > 0) {
+    throw new Error('unmatched brackets')
+  }
+}
+
+type JsonMember = { key: string; value: unknown }
+
+type BodyParserResult = {
+  params: Record<string, unknown>
+  kind: 'json' | 'form' | 'multipart' | 'xml'
+  members?: JsonMember[]
+}
+
+// Ctx.BodyParser: pick the decoder from the content type, or fail with 422.
+async function fiberBodyParser(c: AppContext, goTypeName: string): Promise<BodyParserResult> {
+  const rawContentType = c.req.header('content-type') ?? ''
+  let ctype = parseVendorSpecificContentType(rawContentType.toLowerCase())
+  const semicolon = ctype.indexOf(';')
+  if (semicolon !== -1) {
+    ctype = ctype.slice(0, semicolon)
   }
 
-  const parsed = JSON.parse(raw) as unknown
+  if (ctype.endsWith('json')) {
+    // decoding into a struct never materializes unknown fields as float64
+    const checkNumbers = goTypeName.startsWith('map[')
+    const raw = await c.req.text()
+    const params = jsonBodyParams(raw, goTypeName, checkNumbers)
+    return { params, kind: 'json', members: jsonTopLevelMembers(raw, checkNumbers) }
+  }
+  if (ctype === 'application/x-www-form-urlencoded') {
+    // the decoder is driven by fasthttp's PostArgs, which needs the raw header
+    if (!rawContentType.startsWith('application/x-www-form-urlencoded')) {
+      return { params: nullObject(), kind: 'form' }
+    }
+    return { params: urlEncodedParams(await c.req.text(), false, true), kind: 'form' }
+  }
+  if (ctype === 'multipart/form-data') {
+    if (!rawContentType.startsWith('multipart/form-data')) {
+      return { params: nullObject(), kind: 'multipart' }
+    }
+    if (!/boundary=/i.test(rawContentType)) {
+      throw new Error('request Content-Type has bad boundary or is not multipart/form-data')
+    }
+    // the schema decoder assigns each repeated value in turn, so the last wins
+    const params = await multipartParams(c, 'last')
+    for (const key of Object.keys(params)) {
+      assertBalancedBrackets(key)
+    }
+    return { params, kind: 'multipart' }
+  }
+  if (ctype === 'text/xml' || ctype === 'application/xml') {
+    return { params: xmlBodyParams(await c.req.text()), kind: 'xml' }
+  }
+
+  throw unprocessableEntity()
+}
+
+function jsonBodyParams(raw: string, goTypeName: string, checkNumbers = true): Record<string, unknown> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new Error(goJsonSyntaxError(raw))
+  }
+  if (parsed === null) {
+    // unmarshalling null leaves the target untouched
+    return nullObject()
+  }
   if (!isPlainObject(parsed)) {
-    throw new Error('request body must be an object')
+    throw new Error(`json: cannot unmarshal ${goJsonKind(parsed)} into Go value of type ${goTypeName}`)
   }
-  return parsed
+  return sanitizeJsonValue(parsed, raw, checkNumbers) as Record<string, unknown>
 }
 
-async function bodyOrFormParams(c: AppContext): Promise<Record<string, unknown>> {
-  if (isJsonContentType(c.req.header('content-type') ?? '')) {
-    return jsonParams(c)
+// encoding/json rejects floats it cannot represent and replaces unpaired
+// surrogates with U+FFFD
+function sanitizeJsonValue(value: unknown, raw: string, checkNumbers: boolean): unknown {
+  if (typeof value === 'number') {
+    if (checkNumbers && !Number.isFinite(value)) {
+      throw new Error(
+        `json: cannot unmarshal number ${overflowingNumberLiteral(raw)} into Go value of type float64`,
+      )
+    }
+    return value
   }
-  return formParams(c)
+  if (typeof value === 'string') {
+    return replaceLoneSurrogates(value)
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJsonValue(item, raw, checkNumbers))
+  }
+  if (isPlainObject(value)) {
+    const out = nullObject()
+    for (const key of Object.keys(value)) {
+      out[replaceLoneSurrogates(key)] = sanitizeJsonValue(value[key], raw, checkNumbers)
+    }
+    return out
+  }
+  return value
 }
 
-function extractPathParams(c: AppContext): Record<string, unknown> {
+function hasNonFiniteNumber(value: unknown): boolean {
+  if (typeof value === 'number') {
+    return !Number.isFinite(value)
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasNonFiniteNumber(item))
+  }
+  if (isPlainObject(value)) {
+    return Object.keys(value).some((key) => hasNonFiniteNumber(value[key]))
+  }
+  return false
+}
+
+function overflowingNumberLiteral(raw: string): string {
+  const matches = raw.match(/-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?[eE][+-]?[0-9]+/g) ?? []
+  for (const literal of matches) {
+    if (!Number.isFinite(Number(literal))) {
+      return literal
+    }
+  }
+  return 'value'
+}
+
+function replaceLoneSurrogates(value: string): string {
+  return value.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD')
+}
+
+// An encoding/xml-compatible binder: the root element's direct child elements
+// bind by local name, and only their direct character data counts.
+function xmlBodyParams(raw: string): Record<string, unknown> {
+  // the decoder rewrites \r\n and \r into \n before parsing
+  const scanner = new XmlScanner(raw.replace(/\r\n?/g, '\n'))
+  const out = nullObject()
+
+  // Unmarshal skips character data and directives before the first start element
+  let token = scanner.next()
+  while (token.kind !== 'start') {
+    if (token.kind === 'eof') {
+      throw xmlError('unexpected EOF')
+    }
+    if (token.kind === 'end') {
+      throw xmlError(`unexpected end element </${token.name}>`)
+    }
+    token = scanner.next()
+  }
+
+  const root = token
+  if (root.selfClosing) {
+    return out
+  }
+
+  const open: string[] = []
+  let child: { name: string; text: string } | null = null
+
+  for (;;) {
+    const next = scanner.next()
+    if (next.kind === 'eof') {
+      throw xmlError('unexpected EOF')
+    }
+    if (next.kind === 'skip') {
+      continue
+    }
+    if (next.kind === 'text') {
+      if (child !== null && open.length === 0) {
+        child.text += next.text
+      }
+      continue
+    }
+    if (next.kind === 'start') {
+      if (child === null) {
+        if (next.selfClosing) {
+          out[localName(next.name)] = ''
+        } else {
+          child = { name: next.name, text: '' }
+        }
+      } else if (!next.selfClosing) {
+        open.push(next.name)
+      }
+      continue
+    }
+
+    // end tag
+    if (child === null) {
+      if (next.name !== root.name) {
+        throw xmlError(`element <${root.name}> closed by </${next.name}>`)
+      }
+      return out
+    }
+    if (open.length === 0) {
+      if (next.name !== child.name) {
+        throw xmlError(`element <${child.name}> closed by </${next.name}>`)
+      }
+      out[localName(child.name)] = child.text
+      child = null
+      continue
+    }
+    const expected = open.pop() as string
+    if (next.name !== expected) {
+      throw xmlError(`element <${expected}> closed by </${next.name}>`)
+    }
+  }
+}
+
+function localName(name: string): string {
+  const colon = name.indexOf(':')
+  return colon === -1 ? name : name.slice(colon + 1)
+}
+
+function xmlError(reason: string): Error {
+  return new Error(`failed to unmarshal: XML syntax error on line 1: ${reason}`)
+}
+
+type XmlToken =
+  | { kind: 'eof' }
+  | { kind: 'skip' }
+  | { kind: 'text'; text: string }
+  | { kind: 'start'; name: string; selfClosing: boolean }
+  | { kind: 'end'; name: string }
+
+const XML_SPACE = ' \t\n'
+
+class XmlScanner {
+  private readonly src: string
+  private pos = 0
+
+  constructor(src: string) {
+    this.src = src
+  }
+
+  next(): XmlToken {
+    if (this.pos >= this.src.length) {
+      return { kind: 'eof' }
+    }
+
+    if (this.src[this.pos] !== '<') {
+      const nextTag = this.src.indexOf('<', this.pos)
+      const end = nextTag === -1 ? this.src.length : nextTag
+      const text = decodeXmlText(this.src.slice(this.pos, end))
+      this.pos = end
+      return { kind: 'text', text }
+    }
+
+    if (this.src.startsWith('<![CDATA[', this.pos)) {
+      const end = this.src.indexOf(']]>', this.pos + 9)
+      if (end === -1) {
+        throw xmlError('unexpected EOF')
+      }
+      const text = this.src.slice(this.pos + 9, end)
+      assertXmlCharacters(text)
+      this.pos = end + 3
+      return { kind: 'text', text }
+    }
+    if (this.src.startsWith('<!--', this.pos)) {
+      const end = this.src.indexOf('-->', this.pos + 4)
+      if (end === -1) {
+        throw xmlError('unexpected EOF')
+      }
+      if (this.src.slice(this.pos + 4, end).includes('--')) {
+        throw xmlError('invalid sequence "--" not allowed in comments')
+      }
+      this.pos = end + 3
+      return { kind: 'skip' }
+    }
+    if (this.src.startsWith('<?', this.pos)) {
+      const end = this.src.indexOf('?>', this.pos + 2)
+      if (end === -1) {
+        throw xmlError('unexpected EOF')
+      }
+      const instruction = this.src.slice(this.pos + 2, end)
+      // procInst reads the leading XML name as the target and ignores the rest
+      const target = /^[^\s?]*/.exec(instruction)?.[0] ?? ''
+      const name = xmlNamePrefix(target)
+      if (name === '') {
+        throw xmlError(`invalid XML name: ${target}`)
+      }
+      if (name === 'xml') {
+        const version = /version\s*=\s*("([^"]*)"|'([^']*)')/.exec(instruction)
+        const declaredVersion = version?.[2] ?? version?.[3]
+        if (declaredVersion !== undefined && declaredVersion !== '1.0') {
+          throw new Error(`failed to unmarshal: xml: unsupported version "${declaredVersion}"; only version 1.0 is supported`)
+        }
+        const encoding = /encoding\s*=\s*("([^"]*)"|'([^']*)')/.exec(instruction)
+        const declared = encoding?.[2] ?? encoding?.[3]
+        if (declared !== undefined && declared.toLowerCase() !== 'utf-8') {
+          throw new Error(
+            `failed to unmarshal: xml: encoding "${declared}" declared but Decoder.CharsetReader is nil`,
+          )
+        }
+      }
+      this.pos = end + 2
+      return { kind: 'skip' }
+    }
+    if (this.src.startsWith('<!', this.pos)) {
+      const after = this.src[this.pos + 2] ?? ''
+      if (after === '-') {
+        throw xmlError('invalid sequence <!- not part of <!--')
+      }
+      if (after === '[') {
+        throw xmlError('invalid <![ sequence')
+      }
+      // any other <! ... > run is a directive, and directives are ignored
+      this.skipDirective()
+      return { kind: 'skip' }
+    }
+    if (this.src.startsWith('</', this.pos)) {
+      const end = this.src.indexOf('>', this.pos)
+      if (end === -1) {
+        throw xmlError('unexpected EOF')
+      }
+      const raw = this.src.slice(this.pos + 2, end)
+      if (raw !== '' && XML_SPACE.includes(raw[0])) {
+        // the name has to follow </ immediately
+        throw xmlError(`invalid XML name: ${raw}`)
+      }
+      const name = trimXmlSpace(raw)
+      if (!isXmlName(name)) {
+        throw xmlError(`invalid XML name: ${name}`)
+      }
+      this.pos = end + 1
+      return { kind: 'end', name }
+    }
+
+    return this.readStartTag()
+  }
+
+  private readStartTag(): { kind: 'start'; name: string; selfClosing: boolean } {
+    let i = this.pos + 1
+    const nameStart = i
+    while (i < this.src.length && !XML_SPACE.includes(this.src[i]) && this.src[i] !== '/' && this.src[i] !== '>') {
+      i += 1
+    }
+    const name = this.src.slice(nameStart, i)
+    if (!isXmlName(name)) {
+      throw xmlError(`invalid XML name: ${name}`)
+    }
+
+    // attributes, whose quoted values may hold '>' but never '<'
+    let selfClosing = false
+    for (;;) {
+      while (i < this.src.length && XML_SPACE.includes(this.src[i])) {
+        i += 1
+      }
+      if (i >= this.src.length) {
+        throw xmlError('unexpected EOF')
+      }
+      if (this.src[i] === '>') {
+        i += 1
+        break
+      }
+      if (this.src.startsWith('/>', i)) {
+        selfClosing = true
+        i += 2
+        break
+      }
+
+      const attrStart = i
+      while (
+        i < this.src.length &&
+        !XML_SPACE.includes(this.src[i]) &&
+        this.src[i] !== '=' &&
+        this.src[i] !== '/' &&
+        this.src[i] !== '>'
+      ) {
+        i += 1
+      }
+      const attrName = this.src.slice(attrStart, i)
+      if (!isXmlName(attrName)) {
+        throw xmlError(`invalid XML name: ${attrName}`)
+      }
+      while (i < this.src.length && XML_SPACE.includes(this.src[i])) {
+        i += 1
+      }
+      if (this.src[i] !== '=') {
+        throw xmlError(`attribute name without = in element <${name}>`)
+      }
+      i += 1
+      while (i < this.src.length && XML_SPACE.includes(this.src[i])) {
+        i += 1
+      }
+      const quote = this.src[i]
+      if (quote !== '"' && quote !== "'") {
+        throw xmlError(`unquoted or missing attribute value in element <${name}>`)
+      }
+      const close = this.src.indexOf(quote, i + 1)
+      if (close === -1) {
+        throw xmlError('unexpected EOF')
+      }
+      const value = this.src.slice(i + 1, close)
+      if (value.includes('<')) {
+        throw xmlError(`invalid characters inside attribute value of <${name}>`)
+      }
+      decodeXmlText(value)
+      i = close + 1
+    }
+
+    this.pos = i
+    return { kind: 'start', name, selfClosing }
+  }
+
+  // rawToken accumulates a directive until an unquoted '>' at depth zero, where
+  // '<' raises the depth and an embedded <!-- --> comment is skipped entirely
+  private skipDirective(): void {
+    let i = this.pos + 2
+    let depth = 0
+    let quote = ''
+    while (i < this.src.length) {
+      const char = this.src[i]
+      if (quote === '' && char === '>' && depth === 0) {
+        this.pos = i + 1
+        return
+      }
+      if (char === '"' || char === "'") {
+        if (quote === '') {
+          quote = char
+        } else if (quote === char) {
+          quote = ''
+        }
+        i += 1
+        continue
+      }
+      if (quote === '') {
+        if (char === '>') {
+          depth -= 1
+          i += 1
+          continue
+        }
+        if (char === '<') {
+          if (this.src.startsWith('<!--', i)) {
+            const end = this.src.indexOf('-->', i + 4)
+            if (end === -1) {
+              throw xmlError('unexpected EOF')
+            }
+            i = end + 3
+            continue
+          }
+          depth += 1
+          i += 1
+          continue
+        }
+      }
+      i += 1
+    }
+    throw xmlError('unexpected EOF')
+  }
+}
+
+function trimXmlSpace(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && XML_SPACE.includes(value[start])) {
+    start += 1
+  }
+  while (end > start && XML_SPACE.includes(value[end - 1])) {
+    end -= 1
+  }
+  return value.slice(start, end)
+}
+
+// encoding/xml's frozen XML 1.0 name tables, transcribed from the Go source
+// (each entry is [lo, hi, stride]).
+const XML_NAME_FIRST: [number, number, number][] = [
+  [0x003a,0x003a,1], [0x0041,0x005a,1], [0x005f,0x005f,1], [0x0061,0x007a,1], [0x00c0,0x00d6,1],
+  [0x00d8,0x00f6,1], [0x00f8,0x00ff,1], [0x0100,0x0131,1], [0x0134,0x013e,1], [0x0141,0x0148,1],
+  [0x014a,0x017e,1], [0x0180,0x01c3,1], [0x01cd,0x01f0,1], [0x01f4,0x01f5,1], [0x01fa,0x0217,1],
+  [0x0250,0x02a8,1], [0x02bb,0x02c1,1], [0x0386,0x0386,1], [0x0388,0x038a,1], [0x038c,0x038c,1],
+  [0x038e,0x03a1,1], [0x03a3,0x03ce,1], [0x03d0,0x03d6,1], [0x03da,0x03e0,2], [0x03e2,0x03f3,1],
+  [0x0401,0x040c,1], [0x040e,0x044f,1], [0x0451,0x045c,1], [0x045e,0x0481,1], [0x0490,0x04c4,1],
+  [0x04c7,0x04c8,1], [0x04cb,0x04cc,1], [0x04d0,0x04eb,1], [0x04ee,0x04f5,1], [0x04f8,0x04f9,1],
+  [0x0531,0x0556,1], [0x0559,0x0559,1], [0x0561,0x0586,1], [0x05d0,0x05ea,1], [0x05f0,0x05f2,1],
+  [0x0621,0x063a,1], [0x0641,0x064a,1], [0x0671,0x06b7,1], [0x06ba,0x06be,1], [0x06c0,0x06ce,1],
+  [0x06d0,0x06d3,1], [0x06d5,0x06d5,1], [0x06e5,0x06e6,1], [0x0905,0x0939,1], [0x093d,0x093d,1],
+  [0x0958,0x0961,1], [0x0985,0x098c,1], [0x098f,0x0990,1], [0x0993,0x09a8,1], [0x09aa,0x09b0,1],
+  [0x09b2,0x09b2,1], [0x09b6,0x09b9,1], [0x09dc,0x09dd,1], [0x09df,0x09e1,1], [0x09f0,0x09f1,1],
+  [0x0a05,0x0a0a,1], [0x0a0f,0x0a10,1], [0x0a13,0x0a28,1], [0x0a2a,0x0a30,1], [0x0a32,0x0a33,1],
+  [0x0a35,0x0a36,1], [0x0a38,0x0a39,1], [0x0a59,0x0a5c,1], [0x0a5e,0x0a5e,1], [0x0a72,0x0a74,1],
+  [0x0a85,0x0a8b,1], [0x0a8d,0x0a8d,1], [0x0a8f,0x0a91,1], [0x0a93,0x0aa8,1], [0x0aaa,0x0ab0,1],
+  [0x0ab2,0x0ab3,1], [0x0ab5,0x0ab9,1], [0x0abd,0x0ae0,35], [0x0b05,0x0b0c,1], [0x0b0f,0x0b10,1],
+  [0x0b13,0x0b28,1], [0x0b2a,0x0b30,1], [0x0b32,0x0b33,1], [0x0b36,0x0b39,1], [0x0b3d,0x0b3d,1],
+  [0x0b5c,0x0b5d,1], [0x0b5f,0x0b61,1], [0x0b85,0x0b8a,1], [0x0b8e,0x0b90,1], [0x0b92,0x0b95,1],
+  [0x0b99,0x0b9a,1], [0x0b9c,0x0b9c,1], [0x0b9e,0x0b9f,1], [0x0ba3,0x0ba4,1], [0x0ba8,0x0baa,1],
+  [0x0bae,0x0bb5,1], [0x0bb7,0x0bb9,1], [0x0c05,0x0c0c,1], [0x0c0e,0x0c10,1], [0x0c12,0x0c28,1],
+  [0x0c2a,0x0c33,1], [0x0c35,0x0c39,1], [0x0c60,0x0c61,1], [0x0c85,0x0c8c,1], [0x0c8e,0x0c90,1],
+  [0x0c92,0x0ca8,1], [0x0caa,0x0cb3,1], [0x0cb5,0x0cb9,1], [0x0cde,0x0cde,1], [0x0ce0,0x0ce1,1],
+  [0x0d05,0x0d0c,1], [0x0d0e,0x0d10,1], [0x0d12,0x0d28,1], [0x0d2a,0x0d39,1], [0x0d60,0x0d61,1],
+  [0x0e01,0x0e2e,1], [0x0e30,0x0e30,1], [0x0e32,0x0e33,1], [0x0e40,0x0e45,1], [0x0e81,0x0e82,1],
+  [0x0e84,0x0e84,1], [0x0e87,0x0e88,1], [0x0e8a,0x0e8d,3], [0x0e94,0x0e97,1], [0x0e99,0x0e9f,1],
+  [0x0ea1,0x0ea3,1], [0x0ea5,0x0ea7,2], [0x0eaa,0x0eab,1], [0x0ead,0x0eae,1], [0x0eb0,0x0eb0,1],
+  [0x0eb2,0x0eb3,1], [0x0ebd,0x0ebd,1], [0x0ec0,0x0ec4,1], [0x0f40,0x0f47,1], [0x0f49,0x0f69,1],
+  [0x10a0,0x10c5,1], [0x10d0,0x10f6,1], [0x1100,0x1100,1], [0x1102,0x1103,1], [0x1105,0x1107,1],
+  [0x1109,0x1109,1], [0x110b,0x110c,1], [0x110e,0x1112,1], [0x113c,0x1140,2], [0x114c,0x1150,2],
+  [0x1154,0x1155,1], [0x1159,0x1159,1], [0x115f,0x1161,1], [0x1163,0x1169,2], [0x116d,0x116e,1],
+  [0x1172,0x1173,1], [0x1175,0x119e,41], [0x11a8,0x11ab,3], [0x11ae,0x11af,1], [0x11b7,0x11b8,1],
+  [0x11ba,0x11ba,1], [0x11bc,0x11c2,1], [0x11eb,0x11f0,5], [0x11f9,0x11f9,1], [0x1e00,0x1e9b,1],
+  [0x1ea0,0x1ef9,1], [0x1f00,0x1f15,1], [0x1f18,0x1f1d,1], [0x1f20,0x1f45,1], [0x1f48,0x1f4d,1],
+  [0x1f50,0x1f57,1], [0x1f59,0x1f5b,2], [0x1f5d,0x1f5d,1], [0x1f5f,0x1f7d,1], [0x1f80,0x1fb4,1],
+  [0x1fb6,0x1fbc,1], [0x1fbe,0x1fbe,1], [0x1fc2,0x1fc4,1], [0x1fc6,0x1fcc,1], [0x1fd0,0x1fd3,1],
+  [0x1fd6,0x1fdb,1], [0x1fe0,0x1fec,1], [0x1ff2,0x1ff4,1], [0x1ff6,0x1ffc,1], [0x2126,0x2126,1],
+  [0x212a,0x212b,1], [0x212e,0x212e,1], [0x2180,0x2182,1], [0x3007,0x3007,1], [0x3021,0x3029,1],
+  [0x3041,0x3094,1], [0x30a1,0x30fa,1], [0x3105,0x312c,1], [0x4e00,0x9fa5,1], [0xac00,0xd7a3,1],
+]
+
+const XML_NAME_SECOND: [number, number, number][] = [
+  [0x002d,0x002e,1], [0x0030,0x0039,1], [0x00b7,0x00b7,1], [0x02d0,0x02d1,1], [0x0300,0x0345,1],
+  [0x0360,0x0361,1], [0x0387,0x0387,1], [0x0483,0x0486,1], [0x0591,0x05a1,1], [0x05a3,0x05b9,1],
+  [0x05bb,0x05bd,1], [0x05bf,0x05bf,1], [0x05c1,0x05c2,1], [0x05c4,0x0640,124], [0x064b,0x0652,1],
+  [0x0660,0x0669,1], [0x0670,0x0670,1], [0x06d6,0x06dc,1], [0x06dd,0x06df,1], [0x06e0,0x06e4,1],
+  [0x06e7,0x06e8,1], [0x06ea,0x06ed,1], [0x06f0,0x06f9,1], [0x0901,0x0903,1], [0x093c,0x093c,1],
+  [0x093e,0x094c,1], [0x094d,0x094d,1], [0x0951,0x0954,1], [0x0962,0x0963,1], [0x0966,0x096f,1],
+  [0x0981,0x0983,1], [0x09bc,0x09bc,1], [0x09be,0x09bf,1], [0x09c0,0x09c4,1], [0x09c7,0x09c8,1],
+  [0x09cb,0x09cd,1], [0x09d7,0x09d7,1], [0x09e2,0x09e3,1], [0x09e6,0x09ef,1], [0x0a02,0x0a3c,58],
+  [0x0a3e,0x0a3f,1], [0x0a40,0x0a42,1], [0x0a47,0x0a48,1], [0x0a4b,0x0a4d,1], [0x0a66,0x0a6f,1],
+  [0x0a70,0x0a71,1], [0x0a81,0x0a83,1], [0x0abc,0x0abc,1], [0x0abe,0x0ac5,1], [0x0ac7,0x0ac9,1],
+  [0x0acb,0x0acd,1], [0x0ae6,0x0aef,1], [0x0b01,0x0b03,1], [0x0b3c,0x0b3c,1], [0x0b3e,0x0b43,1],
+  [0x0b47,0x0b48,1], [0x0b4b,0x0b4d,1], [0x0b56,0x0b57,1], [0x0b66,0x0b6f,1], [0x0b82,0x0b83,1],
+  [0x0bbe,0x0bc2,1], [0x0bc6,0x0bc8,1], [0x0bca,0x0bcd,1], [0x0bd7,0x0bd7,1], [0x0be7,0x0bef,1],
+  [0x0c01,0x0c03,1], [0x0c3e,0x0c44,1], [0x0c46,0x0c48,1], [0x0c4a,0x0c4d,1], [0x0c55,0x0c56,1],
+  [0x0c66,0x0c6f,1], [0x0c82,0x0c83,1], [0x0cbe,0x0cc4,1], [0x0cc6,0x0cc8,1], [0x0cca,0x0ccd,1],
+  [0x0cd5,0x0cd6,1], [0x0ce6,0x0cef,1], [0x0d02,0x0d03,1], [0x0d3e,0x0d43,1], [0x0d46,0x0d48,1],
+  [0x0d4a,0x0d4d,1], [0x0d57,0x0d57,1], [0x0d66,0x0d6f,1], [0x0e31,0x0e31,1], [0x0e34,0x0e3a,1],
+  [0x0e46,0x0e46,1], [0x0e47,0x0e4e,1], [0x0e50,0x0e59,1], [0x0eb1,0x0eb1,1], [0x0eb4,0x0eb9,1],
+  [0x0ebb,0x0ebc,1], [0x0ec6,0x0ec6,1], [0x0ec8,0x0ecd,1], [0x0ed0,0x0ed9,1], [0x0f18,0x0f19,1],
+  [0x0f20,0x0f29,1], [0x0f35,0x0f39,2], [0x0f3e,0x0f3f,1], [0x0f71,0x0f84,1], [0x0f86,0x0f8b,1],
+  [0x0f90,0x0f95,1], [0x0f97,0x0f97,1], [0x0f99,0x0fad,1], [0x0fb1,0x0fb7,1], [0x0fb9,0x0fb9,1],
+  [0x20d0,0x20dc,1], [0x20e1,0x3005,3876], [0x302a,0x302f,1], [0x3031,0x3035,1], [0x3099,0x309a,1],
+  [0x309d,0x309e,1], [0x30fc,0x30fe,1],
+]
+
+function inRangeTable(table: [number, number, number][], code: number): boolean {
+  for (const [lo, hi, stride] of table) {
+    if (code < lo) {
+      return false
+    }
+    if (code <= hi) {
+      return stride === 1 || (code - lo) % stride === 0
+    }
+  }
+  return false
+}
+
+// xml.isNameString
+function isXmlName(name: string): boolean {
+  if (name === '') {
+    return false
+  }
+  const codes = Array.from(name, (char) => char.codePointAt(0) as number)
+  const head = codes[0]
+  if (head !== 0x5f && head !== 0x3a && !inRangeTable(XML_NAME_FIRST, head)) {
+    return false
+  }
+  for (const code of codes.slice(1)) {
+    if (
+      code === 0x5f ||
+      code === 0x3a ||
+      code === 0x2e ||
+      code === 0x2d ||
+      inRangeTable(XML_NAME_FIRST, code) ||
+      inRangeTable(XML_NAME_SECOND, code)
+    ) {
+      continue
+    }
+    return false
+  }
+  // nsname rejects a name with more than one colon
+  return (name.match(/:/g) ?? []).length <= 1
+}
+
+// the leading XML name of a string, used for processing instruction targets
+function xmlNamePrefix(value: string): string {
+  let prefix = ''
+  for (const char of value) {
+    const code = char.codePointAt(0) as number
+    const ok =
+      prefix === ''
+        ? code === 0x5f || code === 0x3a || inRangeTable(XML_NAME_FIRST, code)
+        : code === 0x5f ||
+          code === 0x3a ||
+          code === 0x2e ||
+          code === 0x2d ||
+          inRangeTable(XML_NAME_FIRST, code) ||
+          inRangeTable(XML_NAME_SECOND, code)
+    if (!ok) {
+      break
+    }
+    prefix += char
+  }
+  return prefix
+}
+
+// character data: the five predefined entities plus numeric references
+function decodeXmlText(value: string): string {
+  let out = ''
+  let i = 0
+  while (i < value.length) {
+    const char = value[i]
+    if (char === ']' && value.startsWith(']]>', i)) {
+      throw xmlError('unescaped ]]> not in CDATA section')
+    }
+    if (char !== '&') {
+      out += char
+      i += 1
+      continue
+    }
+
+    const semicolon = value.indexOf(';', i)
+    const name = semicolon === -1 ? '' : value.slice(i + 1, semicolon)
+    if (semicolon === -1 || name === '' || /[\s&<>]/.test(name)) {
+      throw xmlError(`invalid character entity &${value.slice(i + 1, i + 12)} (no semicolon)`)
+    }
+
+    if (/^#[0-9]+$/.test(name) || /^#x[0-9a-fA-F]+$/.test(name)) {
+      const code = name[1] === 'x' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10)
+      if (code > 0x10ffff) {
+        throw xmlError(`invalid character entity &${name};`)
+      }
+      // string(rune) turns an unpaired surrogate into U+FFFD
+      out += code >= 0xd800 && code <= 0xdfff ? '�' : String.fromCodePoint(code)
+      i = semicolon + 1
+      continue
+    }
+
+    switch (name) {
+      case 'lt':
+        out += '<'
+        break
+      case 'gt':
+        out += '>'
+        break
+      case 'amp':
+        out += '&'
+        break
+      case 'quot':
+        out += '"'
+        break
+      case 'apos':
+        out += "'"
+        break
+      default:
+        throw xmlError(`invalid character entity &${name};`)
+    }
+    i = semicolon + 1
+  }
+
+  assertXmlCharacters(out)
+  return out
+}
+
+function assertXmlCharacters(text: string): void {
+  for (const char of text) {
+    const code = char.codePointAt(0) as number
+    if (!isXmlCharacter(code)) {
+      throw xmlError(`illegal character code U+${code.toString(16).toUpperCase().padStart(4, '0')}`)
+    }
+  }
+}
+
+// xml.isInCharacterRange
+function isXmlCharacter(code: number): boolean {
+  return (
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    (code >= 0x20 && code <= 0xd7ff) ||
+    (code >= 0xe000 && code <= 0xfffd) ||
+    (code >= 0x10000 && code <= 0x10ffff)
+  )
+}
+
+// the common encoding/json syntax error messages
+function goJsonSyntaxError(raw: string): string {
+  let i = 0
+  while (i < raw.length && (raw[i] === ' ' || raw[i] === '\t' || raw[i] === '\n' || raw[i] === '\r')) {
+    i += 1
+  }
+  if (i >= raw.length) {
+    return 'unexpected end of JSON input'
+  }
+
+  const first = raw[i]
+  if (!/[{[\-0-9"tfn]/.test(first)) {
+    return `invalid character '${first}' looking for beginning of value`
+  }
+  if (first === '{') {
+    let j = i + 1
+    while (j < raw.length && /\s/.test(raw[j])) {
+      j += 1
+    }
+    if (j < raw.length && raw[j] !== '"' && raw[j] !== '}') {
+      return `invalid character '${raw[j]}' looking for beginning of object key string`
+    }
+  }
+  return 'unexpected end of JSON input'
+}
+
+const UNPROCESSABLE_ENTITY = 'Unprocessable Entity'
+
+function unprocessableEntity(): Error {
+  return new Error(UNPROCESSABLE_ENTITY)
+}
+
+function isUnprocessableEntity(err: unknown): boolean {
+  return err instanceof Error && err.message === UNPROCESSABLE_ENTITY
+}
+
+// Fiber keeps UnescapePath disabled, so route params stay percent-encoded and
+// only title/subtitle/body are unescaped, exactly once.
+function extractUrlPathParams(c: AppContext, hasPathParams: boolean): Record<string, unknown> {
   const params: Record<string, unknown> = {}
+  if (!hasPathParams) {
+    // POST /push declares no route params
+    return params
+  }
+  const segments = rawPathSegments(c)
 
-  const deviceKey = c.req.param('device_key') ?? ''
+  const deviceKey = segments[0] ?? ''
   if (deviceKey !== '') {
     params.device_key = deviceKey
   }
 
-  const subtitle = c.req.param('subtitle') ?? ''
+  let subtitle = ''
+  let title = ''
+  let body = ''
+  if (segments.length === 2) {
+    body = segments[1]
+  } else if (segments.length === 3) {
+    title = segments[1]
+    body = segments[2]
+  } else if (segments.length === 4) {
+    title = segments[1]
+    subtitle = segments[2]
+    body = segments[3]
+  }
+
   if (subtitle !== '') {
-    params.subtitle = decodePathSegment(subtitle)
+    params.subtitle = goQueryUnescape(subtitle)
   }
-
-  const title = c.req.param('title') ?? ''
   if (title !== '') {
-    params.title = decodePathSegment(title)
+    params.title = goQueryUnescape(title)
   }
-
-  const body = c.req.param('body') ?? ''
   if (body !== '') {
-    params.body = decodePathSegment(body)
+    params.body = goQueryUnescape(body)
   }
 
   return params
 }
 
-function decodePathSegment(value: string): string {
-  if (!value.includes('%')) {
-    return value
+function rawPathSegments(c: AppContext): string[] {
+  const trimmed = trimTrailingSlashes(rawPath(c.req.url))
+  if (trimmed === '/' || trimmed === '') {
+    return []
   }
-  return decodeURIComponent(value)
+  return trimmed.slice(1).split('/')
 }
 
-function pickString(obj: Record<string, unknown>, key: string): string {
-  const value = obj[key]
-  if (typeof value === 'string') {
-    return value
+// the request path, sliced out of the URL so percent-encoding, case and dot
+// segments survive exactly as Fiber's pathOriginal does
+function rawPath(url: string): string {
+  const start = url.indexOf('/', 8)
+  if (start === -1) {
+    return '/'
   }
-  if (typeof value === 'number' || typeof value === 'boolean') {
-    return String(value)
+  let end = url.length
+  const query = url.indexOf('?', start)
+  if (query !== -1) {
+    end = query
   }
-  if (Array.isArray(value) && value.length > 0) {
-    const first = value[0]
-    if (typeof first === 'string') {
-      return first
+  const hash = url.indexOf('#', start)
+  if (hash !== -1 && hash < end) {
+    end = hash
+  }
+  const path = url.slice(start, end)
+  return path === '' ? '/' : path
+}
+
+function replaceRawPath(url: string, pathname: string): string {
+  const start = url.indexOf('/', 8)
+  if (start === -1) {
+    return url + pathname
+  }
+  let end = url.length
+  const query = url.indexOf('?', start)
+  if (query !== -1) {
+    end = query
+  }
+  const hash = url.indexOf('#', start)
+  if (hash !== -1 && hash < end) {
+    end = hash
+  }
+  return url.slice(0, start) + pathname + url.slice(end)
+}
+
+// StrictRouting is disabled, so every trailing slash is stripped for matching
+function trimTrailingSlashes(pathname: string): string {
+  if (pathname.length <= 1) {
+    return pathname
+  }
+  let end = pathname.length
+  while (end > 0 && pathname[end - 1] === '/') {
+    end -= 1
+  }
+  return pathname.slice(0, end)
+}
+
+// net/url QueryUnescape: '+' becomes a space and invalid escapes are errors.
+function goQueryUnescape(value: string): string {
+  const bytes: number[] = []
+  const encoder = new TextEncoder()
+  for (let i = 0; i < value.length; ) {
+    const char = value[i]
+    if (char === '%') {
+      const hex = value.slice(i + 1, i + 3)
+      if (hex.length < 2 || !isHexPair(hex)) {
+        throw new Error(`invalid URL escape "${value.slice(i, i + 3)}"`)
+      }
+      bytes.push(parseInt(hex, 16))
+      i += 3
+      continue
     }
+    if (char === '+') {
+      bytes.push(0x20)
+      i += 1
+      continue
+    }
+    for (const byte of encoder.encode(char)) {
+      bytes.push(byte)
+    }
+    i += 1
   }
-  return ''
+  return new TextDecoder().decode(new Uint8Array(bytes))
 }
 
-function isJsonContentType(rawContentType: string): boolean {
-  const [contentType] = rawContentType.toLowerCase().split(';', 1)
-  const trimmed = contentType.trim()
-  return trimmed === 'application/json' || trimmed.endsWith('+json')
+function isHexPair(hex: string): boolean {
+  return /^[0-9a-fA-F]{2}$/.test(hex)
+}
+
+function byteLength(value: string): number {
+  return new TextEncoder().encode(value).length
+}
+
+// html.EscapeString
+function htmlEscapeString(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&#34;')
+}
+
+// mime.ParseMediaType, including its parameter validation
+function parseMediaType(contentType: string): string | null {
+  if (contentType === '') {
+    return null
+  }
+
+  const semicolon = contentType.indexOf(';')
+  const rawType = semicolon === -1 ? contentType : contentType.slice(0, semicolon)
+  const mediaType = rawType.trim().toLowerCase()
+  if (!/^[^\s()<>@,;:\\"/[\]?=]+\/[^\s()<>@,;:\\"/[\]?=]+$/.test(mediaType)) {
+    return null
+  }
+  if (semicolon !== -1 && !hasValidMediaTypeParams(contentType.slice(semicolon + 1))) {
+    return null
+  }
+  return mediaType
+}
+
+function hasValidMediaTypeParams(rest: string): boolean {
+  // ParseMediaType tolerates a repeated parameter with an identical value
+  const seen = new Map<string, string>()
+  let remaining = rest
+  let expectSeparator = false
+
+  for (;;) {
+    if (expectSeparator) {
+      const next = remaining.replace(/^\s+/, '')
+      if (next === '') {
+        return true
+      }
+      // parameters must be separated by a semicolon
+      if (!next.startsWith(';')) {
+        return false
+      }
+      remaining = next.slice(1)
+      expectSeparator = false
+    }
+
+    remaining = remaining.replace(/^\s+/, '')
+    if (remaining === '') {
+      return true
+    }
+    if (remaining.startsWith(';')) {
+      // an empty parameter is a syntax error
+      return false
+    }
+
+    const equals = remaining.indexOf('=')
+    if (equals <= 0) {
+      return false
+    }
+    const attribute = remaining.slice(0, equals).trim().toLowerCase()
+    if (!isMediaTypeToken(attribute)) {
+      return false
+    }
+
+    remaining = remaining.slice(equals + 1).replace(/^[ \t]+/, '')
+    if (remaining.startsWith('"')) {
+      let i = 1
+      let closed = false
+      while (i < remaining.length) {
+        if (remaining[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (remaining[i] === '"') {
+          closed = true
+          i += 1
+          break
+        }
+        i += 1
+      }
+      if (!closed) {
+        return false
+      }
+      const quoted = unescapeMediaTypeValue(remaining.slice(1, i - 1))
+      if (seen.has(attribute) && seen.get(attribute) !== quoted) {
+        return false
+      }
+      seen.set(attribute, quoted)
+      remaining = remaining.slice(i)
+      expectSeparator = true
+      continue
+    }
+
+    const value = /^[^\s;]*/.exec(remaining)?.[0] ?? ''
+    if (!isMediaTypeToken(value)) {
+      return false
+    }
+    if (seen.has(attribute) && seen.get(attribute) !== value) {
+      return false
+    }
+    seen.set(attribute, value)
+    remaining = remaining.slice(value.length)
+    expectSeparator = true
+  }
+}
+
+// consumeValue drops a backslash only before a tspecial, so a backslash before an
+// ordinary character stays in the value
+function unescapeMediaTypeValue(quoted: string): string {
+  let out = ''
+  for (let i = 0; i < quoted.length; i += 1) {
+    if (quoted[i] === '\\' && i + 1 < quoted.length && isMediaTypeSpecial(quoted[i + 1])) {
+      out += quoted[i + 1]
+      i += 1
+      continue
+    }
+    out += quoted[i]
+  }
+  return out
+}
+
+function isMediaTypeSpecial(char: string): boolean {
+  return '()<>@,;:\\"/[]?='.includes(char)
+}
+
+function isMediaTypeToken(value: string): boolean {
+  return value !== '' && !/[\s()<>@,;:\\"/[\]?=]/.test(value)
+}
+
+// utils.ParseVendorSpecificContentType
+function parseVendorSpecificContentType(contentType: string): string {
+  const plusIndex = contentType.indexOf('+')
+  if (plusIndex === -1) {
+    return contentType
+  }
+
+  let parsableType: string
+  const semiColonIndex = contentType.indexOf(';')
+  if (semiColonIndex === -1) {
+    parsableType = contentType.slice(plusIndex + 1)
+  } else if (plusIndex < semiColonIndex) {
+    parsableType = contentType.slice(plusIndex + 1, semiColonIndex)
+  } else {
+    return contentType.slice(0, semiColonIndex)
+  }
+
+  const slashIndex = contentType.indexOf('/')
+  if (slashIndex === -1) {
+    return contentType
+  }
+
+  return contentType.slice(0, slashIndex + 1) + parsableType
+}
+
+// routeDoPush picks V2 when the parsed content type starts with application/json
+function isJsonPushContentType(rawContentType: string): boolean {
+  return parseVendorSpecificContentType(rawContentType.toLowerCase()).startsWith('application/json')
 }
 
 function success(message = 'success'): CommonResp {
@@ -694,8 +2925,8 @@ function data<T>(payload: T): CommonResp<T> {
   return {
     code: 200,
     message: 'success',
-    timestamp: nowSeconds(),
     data: payload,
+    timestamp: nowSeconds(),
   }
 }
 
@@ -703,8 +2934,125 @@ function nowSeconds(): number {
   return Math.floor(Date.now() / 1000)
 }
 
+// Go maps have no prototype chain, so params are collected in null-prototype
+// objects and copied key by key; assigning __proto__ must stay a plain key.
+function nullObject(): Record<string, unknown> {
+  return Object.create(null) as Record<string, unknown>
+}
+
+function assignParams(target: Record<string, unknown>, source: Record<string, unknown>): void {
+  for (const key of Object.keys(source)) {
+    target[key] = source[key]
+  }
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+// the encoding/json name for a decoded JSON value
+function goJsonKind(value: unknown): string {
+  if (Array.isArray(value)) {
+    return 'array'
+  }
+  switch (typeof value) {
+    case 'string':
+      return 'string'
+    case 'number':
+      return 'number'
+    case 'boolean':
+      return 'bool'
+    case 'object':
+      return value === null ? 'null' : 'object'
+    default:
+      return 'object'
+  }
+}
+
+// the Go dynamic type of a value decoded from JSON, as printed in panics
+function goTypeName(value: unknown): string {
+  if (value === null || value === undefined) {
+    return 'nil'
+  }
+  if (Array.isArray(value)) {
+    return '[]interface {}'
+  }
+  switch (typeof value) {
+    case 'string':
+      return 'string'
+    case 'number':
+      return 'float64'
+    case 'boolean':
+      return 'bool'
+    default:
+      return 'map[string]interface {}'
+  }
+}
+
+// fmt.Sprintf("%v", value) for values decoded from JSON
+function goFormatValue(value: unknown): string {
+  if (value === null || value === undefined) {
+    return '<nil>'
+  }
+  if (typeof value === 'string') {
+    return value
+  }
+  if (typeof value === 'boolean') {
+    return value ? 'true' : 'false'
+  }
+  if (typeof value === 'number') {
+    return goFormatFloat(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => goFormatValue(item)).join(' ')}]`
+  }
+  if (isPlainObject(value)) {
+    const keys = Object.keys(value).sort()
+    return `map[${keys.map((key) => `${key}:${goFormatValue(value[key])}`).join(' ')}]`
+  }
+  return String(value)
+}
+
+// strconv.FormatFloat(value, 'g', -1, 64)
+function goFormatFloat(value: number): string {
+  if (Number.isNaN(value)) {
+    return 'NaN'
+  }
+  if (value === Infinity) {
+    return '+Inf'
+  }
+  if (value === -Infinity) {
+    return '-Inf'
+  }
+
+  const negative = value < 0 || Object.is(value, -0)
+  const magnitude = Math.abs(value)
+  const sign = negative ? '-' : ''
+
+  if (magnitude === 0) {
+    return `${sign}0`
+  }
+
+  // toExponential() without arguments yields the shortest round-trip digits
+  const [mantissa, rawExponent] = magnitude.toExponential().split('e')
+  const exponent = Number(rawExponent)
+  const digits = mantissa.replace('.', '')
+
+  // 'g' with shortest precision switches to 'e' below -4 and at 6 or above
+  if (exponent < -4 || exponent >= 6) {
+    const exponentSign = exponent < 0 ? '-' : '+'
+    const exponentDigits = String(Math.abs(exponent)).padStart(2, '0')
+    return `${sign}${mantissa}e${exponentSign}${exponentDigits}`
+  }
+
+  const pointPosition = exponent + 1
+  if (pointPosition <= 0) {
+    return `${sign}0.${'0'.repeat(-pointPosition)}${digits}`
+  }
+  if (pointPosition >= digits.length) {
+    return `${sign}${digits}${'0'.repeat(pointPosition - digits.length)}`
+  }
+  return `${sign}${digits.slice(0, pointPosition)}.${digits.slice(pointPosition)}`
 }
 
 function base64ToBytes(base64: string): Uint8Array {
@@ -729,4 +3077,60 @@ function base64UrlEncodeBytes(bytes: Uint8Array): string {
   return btoa(raw).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
 }
 
-export default app
+// Fiber matches routes against a detection path that is lowercased (CaseSensitive
+// off) and stripped of trailing slashes (StrictRouting off), while route params
+// keep the original path. Rewrite the request the same way, but only lowercase a
+// fixed route's literal segment when that route exists for this method.
+function canonicalPathname(pathname: string, method: string): string {
+  const trimmed = trimTrailingSlashes(pathname)
+  if (trimmed === '') {
+    // slash-only paths match no route at all
+    return pathname
+  }
+  if (trimmed === '/') {
+    return '/'
+  }
+
+  const segments = trimmed.slice(1).split('/')
+  const first = segments[0].toLowerCase()
+  const isGet = method === 'GET' || method === 'HEAD'
+
+  if (segments.length === 1) {
+    if (isGet && (first === 'ping' || first === 'healthz' || first === 'info')) {
+      return `/${first}`
+    }
+    if (first === 'register' && (isGet || method === 'POST')) {
+      return '/register'
+    }
+    if (first === 'push' && method === 'POST') {
+      return '/push'
+    }
+    if (first === 'mcp') {
+      return '/mcp'
+    }
+  } else if (segments.length === 2) {
+    if (isGet && first === 'register') {
+      return `/register/${segments[1]}`
+    }
+    if (first === 'mcp') {
+      return `/mcp/${segments[1]}`
+    }
+  }
+
+  return trimmed
+}
+
+export default {
+  async fetch(request: Request, env: Bindings, ctx: ExecutionContext): Promise<Response> {
+    const path = rawPath(request.url)
+    const canonical = canonicalPathname(path, request.method)
+
+    let routed = request
+    if (canonical !== path) {
+      routed = new Request(replaceRawPath(request.url, canonical), request)
+      originalPaths.set(routed, path)
+    }
+
+    return app.fetch(routed, env, ctx)
+  },
+}
