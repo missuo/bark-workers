@@ -31,8 +31,15 @@ A `Hono + Cloudflare D1` Bark Server compatible implementation that can be deplo
 | `devicetoken` | string | yes* | Legacy alias of `device_token` |
 | `device_key` | string | no | Existing Bark device key |
 | `key` | string | no | Legacy alias of `device_key` |
+| `device_type` | string | no | `ios` (default) or `watchos`, case-insensitive |
 
 \* One of `device_token` or `devicetoken` is required.
+
+`POST /register` accepts the same fields in its JSON, form or XML body. The device type picks the
+APNs topic used for every push to that key: `me.fin.bark` for `ios`, `me.fin.bark.watch` for
+`watchos`. Any other value is rejected with `400 invalid device type: <value>`, and the
+registration response echoes the stored `device_type`. Devices registered before watchOS support
+are treated as `ios`.
 
 ### Push endpoints (`POST /push` and legacy routes)
 
@@ -86,13 +93,25 @@ notifications through Bark. It exposes a single `notify` tool.
 | `/mcp` | Generic endpoint. Requires `device_key` in the tool arguments. |
 | `/mcp/:device_key` | Device-specific endpoint. `device_key` is taken from the URL, so the agent does not need to know it. |
 
-The transport mirrors `bark-server`'s `mcp-go` setup: SSE streaming is disabled (`GET /mcp` returns
-`405`), `POST` requests must be `application/json` and are answered with a single JSON-RPC response,
-and `initialize` returns an `Mcp-Session-Id` header that later requests must carry. Session IDs are
-validated by format only (prefix plus UUID), so any worker instance accepts a session issued by
-another one; initialized session IDs are additionally remembered in-process, only so that sampling
-responses get the same reply upstream gives. Negotiated protocol versions are `2025-11-25`,
-`2025-06-18`, `2025-03-26` and `2024-11-05`.
+The transport mirrors `bark-server`'s `mcp-go` v1.1 setup. `POST` requests must be
+`application/json`. `HEAD` returns `200`. The server advertises the `tools` capability without
+`listChanged`. Two protocol eras are served side by side, and each request is assigned to one by the
+version it declares:
+
+- **2026-07-28 (stateless).** The request carries `io.modelcontextprotocol/protocolVersion` and
+  `io.modelcontextprotocol/clientCapabilities` in `params._meta`, plus matching
+  `Mcp-Protocol-Version` and `Mcp-Method` headers. `tools/call` also needs an `Mcp-Name` header.
+  There is no `initialize` handshake and no session: clients start with `server/discover`, and
+  `Mcp-Session-Id` is ignored. JSON-RPC errors map onto HTTP status codes (`404` for an unknown
+  method, `400` for invalid requests). Results carry `resultType` and the server identity in
+  `_meta`. `subscriptions/listen` acknowledges and closes immediately, because nothing can be
+  subscribed to. `GET` and `DELETE` return `405`.
+- **Legacy (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`).** `initialize` returns an
+  `Mcp-Session-Id` header that later requests must carry. It never negotiates 2026-07-28. Session IDs
+  are validated by format only (prefix plus UUID), so any worker instance accepts a session issued by
+  another one. Initialized session IDs are also remembered in-process until they have been idle for
+  10 minutes, matching upstream's `WithSessionIdleTTL`. That memory exists only so that sampling
+  responses get the same reply upstream gives. SSE streaming is disabled (`GET /mcp` returns `405`).
 
 Claude Code:
 
@@ -141,8 +160,17 @@ value formatting. The following are known, deliberate differences:
 - Key order inside `data` payloads is stable here and randomized upstream (Go map iteration), and
   Cloudflare supplies its own `Server`/`Date` headers.
 - Initialized MCP session IDs are remembered per worker instance and capped at 100k entries, where
-  upstream keeps an unbounded per-process map. This is only observable through sampling responses,
-  which this server never asks for.
+  upstream keeps a per-process map. Both forget a session after 10 idle minutes, but upstream's
+  sweeper only runs every 5 minutes, so it may answer for up to 15. This is only observable through
+  sampling responses, which this server never asks for.
+- Go's decoding error texts follow Go 1.26, the version `bark-server`'s `go.mod` declares and CI
+  builds releases with. Go 1.27 (for example the `golang:1-alpine` Docker build) words them
+  differently.
+- `subscriptions/listen` always streams its `notifications/subscriptions/acknowledged` event before
+  the result. Upstream races the two and drops the acknowledgement about half the time.
+- The Workers runtime decodes request headers as UTF-8 before the worker sees them, so a header
+  carrying invalid UTF-8 bytes is quoted with `\uFFFD` in MCP header-mismatch errors where upstream
+  shows the raw bytes. A JSON-RPC `id` of `-0` is echoed as `0`.
 
 ## Local Setup
 
@@ -162,7 +190,8 @@ npx wrangler d1 create bark-workers
    - Put the returned `database_id` into `[[d1_databases]]`.
    - Ensure the D1 binding name is `DB`.
 
-3. Apply migrations:
+3. Apply migrations (also run this after upgrading, e.g. `0002_device_type.sql` adds watchOS
+   support to an existing database):
 
 ```bash
 npx wrangler d1 migrations apply bark-workers --remote
@@ -181,7 +210,7 @@ No runtime parameters are exposed.
 All behavior is fixed to defaults in code (same style as `bark-worker-server` default setup):
 
 - APNs host: production (`api.push.apple.com`)
-- APNs topic: `me.fin.bark`
+- APNs topic: `me.fin.bark` (iOS) or `me.fin.bark.watch` (watchOS), chosen by the registered `device_type`
 - Batch push limit: unlimited (`-1`)
 - Basic auth: disabled
 - New device registration: enabled

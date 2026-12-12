@@ -18,6 +18,7 @@ type PushMessage = {
   id: string
   deviceKey: string
   deviceToken: string
+  deviceType: string
   subtitle: string
   title: string
   body: string
@@ -28,6 +29,9 @@ type PushMessage = {
 const APNS_KEY_ID = 'LH4T9V5U4R'
 const APNS_TEAM_ID = '5U8LBRXG3A'
 const APNS_TOPIC = 'me.fin.bark'
+const APNS_WATCHOS_TOPIC = 'me.fin.bark.watch'
+const DEVICE_TYPE_IOS = 'ios'
+const DEVICE_TYPE_WATCHOS = 'watchos'
 const APNS_HOST = 'https://api.push.apple.com'
 const APNS_PRIVATE_KEY = `-----BEGIN PRIVATE KEY-----
 MIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQg4vtC3g5L5HgKGJ2+
@@ -42,9 +46,28 @@ const INFO_COMMIT = ''
 
 const MCP_SERVER_NAME = 'Bark MCP Server'
 const MCP_SERVER_NAME_SPECIFIC = 'Bark MCP Server (Specific)'
-const MCP_LATEST_PROTOCOL_VERSION = '2025-11-25'
+// 2026-07-28 dropped the initialize handshake and protocol level sessions; the
+// versions before it are served through the legacy, session based path
+const MCP_MODERN_PROTOCOL_VERSION = '2026-07-28'
+const MCP_LATEST_LEGACY_PROTOCOL_VERSION = '2025-11-25'
 const MCP_FALLBACK_PROTOCOL_VERSION = '2025-03-26'
-const MCP_VALID_PROTOCOL_VERSIONS = [MCP_LATEST_PROTOCOL_VERSION, '2025-06-18', '2025-03-26', '2024-11-05']
+const MCP_VALID_PROTOCOL_VERSIONS = [
+  MCP_MODERN_PROTOCOL_VERSION,
+  MCP_LATEST_LEGACY_PROTOCOL_VERSION,
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+]
+const MCP_PROTOCOL_VERSION_HEADER = 'Mcp-Protocol-Version'
+const MCP_METHOD_HEADER = 'Mcp-Method'
+const MCP_NAME_HEADER = 'Mcp-Name'
+const MCP_META_PROTOCOL_VERSION = 'io.modelcontextprotocol/protocolVersion'
+const MCP_META_CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities'
+const MCP_META_SERVER_INFO = 'io.modelcontextprotocol/serverInfo'
+const MCP_META_SUBSCRIPTION_ID = 'io.modelcontextprotocol/subscriptionId'
+const MCP_HEADER_MISMATCH = -32020
+const MCP_MISSING_REQUIRED_CLIENT_CAPABILITY = -32021
+const MCP_UNSUPPORTED_PROTOCOL_VERSION = -32022
 const MCP_SESSION_ID_HEADER = 'Mcp-Session-Id'
 const MCP_SESSION_ID_PREFIX = 'mcp-session-'
 const MCP_TOOL_NAME = 'notify'
@@ -52,6 +75,8 @@ const MCP_TOOL_NAME = 'notify'
 const MCP_UNSUPPORTED_METHODS: Record<string, string> = Object.assign(Object.create(null), {
   'logging/setLevel': 'logging not supported',
   'resources/list': 'resources not supported',
+  'resources/subscribe': 'resources not supported',
+  'resources/unsubscribe': 'resources not supported',
   'resources/templates/list': 'resources not supported',
   'resources/read': 'resources not supported',
   'prompts/list': 'prompts not supported',
@@ -62,25 +87,42 @@ const MCP_UNSUPPORTED_METHODS: Record<string, string> = Object.assign(Object.cre
   'tasks/cancel': 'tasks not supported',
   'completion/complete': 'completions not supported',
 })
+// methods a 2026-07-28 request may no longer use, checked before the capability
+const MCP_REMOVED_IN_MODERN_METHODS = new Set([
+  'initialize',
+  'ping',
+  'logging/setLevel',
+  'resources/subscribe',
+  'resources/unsubscribe',
+  'tasks/list',
+  'tasks/result',
+])
+// methods introduced by 2026-07-28 that a legacy request cannot use
+const MCP_MODERN_ONLY_METHODS = new Set(['server/discover', 'subscriptions/listen'])
 // the request struct and params type each method unmarshals into
 const MCP_PARAMS_TYPES: Record<string, [string, string]> = Object.assign(Object.create(null), {
   initialize: ['InitializeRequest.params', 'mcp.InitializeParams'],
   ping: ['PingRequest.Request.params', 'mcp.RequestParams'],
   'tools/list': ['ListToolsRequest.PaginatedRequest.params', 'mcp.PaginatedParams'],
-  'tools/call': ['CallToolRequest.params', 'mcp.CallToolParams'],
+  // CallToolParams unmarshals itself through a local params struct
+  'tools/call': ['CallToolRequest.params', 'mcp.params'],
+  'server/discover': ['DiscoverRequest.params', 'mcp.DiscoverParams'],
+  'subscriptions/listen': ['SubscriptionsListenRequest.params', 'mcp.SubscriptionsListenParams'],
 })
 // mirrors each StreamableHTTPServer's in-process activeSessions map: the generic
-// and the device specific endpoint are separate servers upstream
+// and the device specific endpoint are separate servers upstream. Values are the
+// last activity, since WithSessionIdleTTL sweeps sessions idle for 10 minutes.
 const MCP_SESSION_LIMIT = 100000
-const mcpActiveSessions: Record<'generic' | 'specific', Set<string>> = {
-  generic: new Set<string>(),
-  specific: new Set<string>(),
+const MCP_SESSION_IDLE_TTL_MS = 10 * 60 * 1000
+const mcpActiveSessions: Record<'generic' | 'specific', Map<string, number>> = {
+  generic: new Map<string, number>(),
+  specific: new Map<string, number>(),
 }
 
 const SHORTUUID_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 const SHORTUUID_PAD_LENGTH = 13
 const originalPaths = new WeakMap<Request, string>()
-const DEVICE_INFO_FIELDS = ['device_key', 'device_token', 'key', 'devicetoken'] as const
+const DEVICE_INFO_FIELDS = ['device_key', 'device_token', 'device_type', 'key', 'devicetoken'] as const
 
 const CONTENT_TYPE_JSON = 'application/json'
 const CONTENT_TYPE_TEXT = 'text/plain; charset=utf-8'
@@ -255,14 +297,24 @@ async function doRegister(c: AppContext, compat: boolean) {
     return jsonResp(c, failed(400, 'device token is invalid'), 400)
   }
 
+  // device type is used to select the APNs topic when pushing; default to ios for compatibility
+  let deviceType = goToLower(bound.values.device_type)
+  if (deviceType === '') {
+    deviceType = DEVICE_TYPE_IOS
+  }
+  if (deviceType !== DEVICE_TYPE_IOS && deviceType !== DEVICE_TYPE_WATCHOS) {
+    return jsonResp(c, failed(400, `invalid device type: ${bound.values.device_type}`), 400)
+  }
+
   try {
-    const newKey = await saveDeviceTokenByKey(c.env.DB, deviceKey, token)
+    const newKey = await saveDeviceTokenByKey(c.env.DB, deviceKey, token, deviceType)
     return jsonResp(
       c,
       data({
         key: newKey,
         device_key: newKey,
         device_token: token,
+        device_type: deviceType,
       }),
     )
   } catch (err) {
@@ -277,7 +329,7 @@ function bindDeviceInfo(
   caseInsensitive: boolean,
   rawMembers: JsonMember[] | null,
 ): { values: Record<string, string>; err: Error | null } {
-  const values: Record<string, string> = { device_key: '', device_token: '', key: '', devicetoken: '' }
+  const values: Record<string, string> = { device_key: '', device_token: '', device_type: '', key: '', devicetoken: '' }
   let err: Error | null = null
 
   const entries: [string, unknown][] =
@@ -419,13 +471,23 @@ async function routeDoPushV2(c: AppContext, hasPathParams: boolean) {
 }
 
 async function routeMcp(c: AppContext, pathDeviceKey: string) {
+  const generic = pathDeviceKey === ''
   if (c.req.method === 'GET') {
+    if (isModernMcpProtocol(mcpHeader(c, MCP_PROTOCOL_VERSION_HEADER))) {
+      return rejectModernMcpMethod(c, 'GET')
+    }
     // SSE streaming is disabled, same as the upstream deployment path
     return httpError(c, 'Streaming is disabled on this server', 405)
   }
   if (c.req.method === 'DELETE') {
+    if (isModernMcpProtocol(mcpHeader(c, MCP_PROTOCOL_VERSION_HEADER))) {
+      return rejectModernMcpMethod(c, 'DELETE')
+    }
     // the stateless generating session manager has nothing to terminate
-    mcpSessionStore(pathDeviceKey === '').delete(c.req.header(MCP_SESSION_ID_HEADER) ?? '')
+    mcpSessionStore(generic).delete(c.req.header(MCP_SESSION_ID_HEADER) ?? '')
+    return c.body(null, 200)
+  }
+  if (c.req.method === 'HEAD') {
     return c.body(null, 200)
   }
   if (c.req.method !== 'POST') {
@@ -470,20 +532,39 @@ async function routeMcp(c: AppContext, pathDeviceKey: string) {
     return c.body(null, 202)
   }
 
+  const era = detectMcpEra(c, message)
+  // the raw ID unmarshaled into an any, nil when Go cannot decode it
+  const requestId = (hasNonFiniteNumber(message.id) ? null : (message.id ?? null)) as JsonRpcId
+
   // sampling responses are answered before the session is prepared
   if (method === '' && hasRawId && (message.result !== undefined || message.error !== undefined)) {
-    return handleMcpSamplingResponse(c, raw, pathDeviceKey === '')
+    if (era.modern) {
+      return jsonRpcErrorResponse(
+        c,
+        requestId,
+        -32600,
+        `client-to-server responses are not supported in protocol version ${MCP_MODERN_PROTOCOL_VERSION}: server-initiated requests were replaced by multi round-trip requests`,
+      )
+    }
+    return handleMcpSamplingResponse(c, raw, generic)
   }
 
-  const isInitialize = method === 'initialize'
+  const isInitialize = method === 'initialize' && !era.modern
   let sessionId = ''
-  if (isInitialize) {
+  if (era.modern) {
+    // 2026-07-28 has no sessions: Mcp-Session-Id is ignored and never minted
+    const rejected = validateModernMcpRequest(c, era, requestId)
+    if (rejected !== null) {
+      return rejected
+    }
+  } else if (isInitialize) {
     sessionId = generateMcpSessionId()
   } else {
     sessionId = c.req.header(MCP_SESSION_ID_HEADER) ?? ''
     if (!validateMcpSessionId(sessionId)) {
       return httpError(c, 'Invalid session ID', 404)
     }
+    touchMcpSession(sessionId, generic)
   }
 
   const response = await handleMcpMessage(c, pathDeviceKey, message, raw)
@@ -491,13 +572,85 @@ async function routeMcp(c: AppContext, pathDeviceKey: string) {
     return c.body(null, 202)
   }
 
+  if (isMcpStream(response)) {
+    // the acknowledgement notification upgrades the response to SSE
+    const body = response.stream.map((event) => `event: message\ndata: ${marshalJson(event)}\n\n`).join('')
+    return bodyResp(c, body, 200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+  }
+
   const headers: Record<string, string> = { 'content-type': CONTENT_TYPE_JSON }
   if (isInitialize && sessionId !== '') {
     // send the session ID back to the client and register the session
     headers[MCP_SESSION_ID_HEADER] = sessionId
-    rememberMcpSession(sessionId, pathDeviceKey === '')
+    rememberMcpSession(sessionId, generic)
   }
-  return bodyResp(c, encodeJsonLine(response), 200, headers)
+  // 2026-07-28 maps JSON-RPC error codes onto HTTP status codes
+  let status = 200
+  if (era.modern && isPlainObject(response.error) && typeof response.error.code === 'number') {
+    status = mcpHttpStatusForError(response.error.code)
+  }
+  return bodyResp(c, encodeJsonLine(response), status, headers)
+}
+
+// validateModernRequest: the transport level checks of a 2026-07-28 POST
+function validateModernMcpRequest(c: AppContext, era: McpEra, id: JsonRpcId): Response | null {
+  const reject = (code: number, message: string) => jsonRpcErrorResponse(c, id, code, message)
+  // streams are no longer resumable
+  if (mcpHeader(c, 'Last-Event-ID') !== '') {
+    return reject(
+      MCP_HEADER_MISMATCH,
+      `Last-Event-ID is not supported in protocol version ${MCP_MODERN_PROTOCOL_VERSION}: streams are not resumable, re-issue the request with a new ID`,
+    )
+  }
+  // the version must be stated in both the header and the body, and agree
+  if (era.headerVersion === '') {
+    return reject(
+      MCP_HEADER_MISMATCH,
+      `${MCP_PROTOCOL_VERSION_HEADER} header is required for requests carrying ${MCP_META_PROTOCOL_VERSION}`,
+    )
+  }
+  if (era.metaVersion === '') {
+    return reject(-32602, `missing or invalid _meta field ${MCP_META_PROTOCOL_VERSION}`)
+  }
+  if (era.headerVersion !== era.metaVersion) {
+    return reject(
+      MCP_HEADER_MISMATCH,
+      `${MCP_PROTOCOL_VERSION_HEADER} header ${era.headerVersion} does not match request ${MCP_META_PROTOCOL_VERSION} ${era.metaVersion}`,
+    )
+  }
+  if (!MCP_VALID_PROTOCOL_VERSIONS.includes(era.metaVersion)) {
+    return bodyResp(c, encodeJsonLine(mcpUnsupportedVersionError(id, era.metaVersion)), 400, {
+      'content-type': CONTENT_TYPE_JSON,
+    })
+  }
+  return null
+}
+
+// httpStatusForJSONRPCError
+function mcpHttpStatusForError(code: number): number {
+  switch (code) {
+    case -32601:
+      return 404
+    case MCP_HEADER_MISMATCH:
+    case MCP_MISSING_REQUIRED_CLIENT_CAPABILITY:
+    case MCP_UNSUPPORTED_PROTOCOL_VERSION:
+    case -32600:
+    case -32602:
+    case -32700:
+      return 400
+    default:
+      return 200
+  }
+}
+
+// rejectModernSessionMethod: GET and DELETE are gone from the 2026-07-28 transport
+function rejectModernMcpMethod(c: AppContext, verb: string) {
+  c.header('Allow', 'POST')
+  return httpError(
+    c,
+    `${verb} is not supported in protocol version ${MCP_MODERN_PROTOCOL_VERSION}: server-to-client messages use subscriptions/listen`,
+    405,
+  )
 }
 
 function handleMcpSamplingResponse(c: AppContext, raw: string, generic: boolean) {
@@ -512,7 +665,7 @@ function handleMcpSamplingResponse(c: AppContext, raw: string, generic: boolean)
   if (!isInt64Literal(rawJsonMember(raw, 'id'))) {
     return httpError(c, 'Invalid request ID in sampling response', 400)
   }
-  if (!mcpSessionStore(generic).has(sessionId)) {
+  if (!hasActiveMcpSession(sessionId, generic)) {
     return httpError(c, 'No active session found for the given session ID', 404)
   }
   // this server never issues sampling requests, so nothing is ever pending
@@ -682,9 +835,10 @@ function isInt64Literal(literal: string | null): boolean {
 }
 
 // The typed request each method unmarshals into: the params field itself plus
-// the fields inside params, checked in JSON encounter order like encoding/json.
+// the fields inside params, checked in JSON encounter order like encoding/json,
+// which keeps decoding after a type error and reports the first one.
 type McpFieldCheck = {
-  kind: 'object' | 'string' | 'array' | 'bool' | 'number'
+  kind: 'object' | 'string' | 'array' | 'bool' | 'int64' | 'map'
   field: string
   type: string
   children?: McpFieldChecks
@@ -692,8 +846,135 @@ type McpFieldCheck = {
   elements?: McpFieldChecks
   // element type for arrays of primitives
   elementKind?: 'string'
+  // a map whose values are left undecoded (json.RawMessage like), so a float
+  // Go cannot represent is not an error
+  opaqueValues?: boolean
 }
 type McpFieldChecks = Record<string, McpFieldCheck>
+
+// _meta decodes through Meta.UnmarshalJSON into a map[string]any
+function mcpMetaCheck(field: string): McpFieldCheck {
+  return { kind: 'map', field, type: 'map[string]interface {}' }
+}
+
+const MCP_CLIENT_CAPABILITIES_FIELDS: McpFieldChecks = {
+  extensions: {
+    kind: 'map',
+    field: 'ClientCapabilities.params.capabilities.extensions',
+    type: 'map[string]interface {}',
+  },
+  experimental: {
+    kind: 'map',
+    field: 'ClientCapabilities.params.capabilities.experimental',
+    type: 'map[string]interface {}',
+  },
+  roots: {
+    kind: 'object',
+    field: 'ClientCapabilities.params.capabilities.roots',
+    type: 'struct { ListChanged bool "json:\\"listChanged,omitempty\\"" }',
+    children: {
+      listChanged: {
+        kind: 'bool',
+        field: '.params.capabilities.roots.listChanged',
+        type: 'bool',
+      },
+    },
+  },
+  sampling: {
+    kind: 'object',
+    field: 'ClientCapabilities.params.capabilities.sampling',
+    type: 'mcp.SamplingCapability',
+    children: {
+      context: {
+        kind: 'object',
+        field: 'SamplingCapability.params.capabilities.sampling.context',
+        type: 'struct {}',
+      },
+      tools: {
+        kind: 'object',
+        field: 'SamplingCapability.params.capabilities.sampling.tools',
+        type: 'struct {}',
+      },
+    },
+  },
+  elicitation: {
+    kind: 'object',
+    field: 'ClientCapabilities.params.capabilities.elicitation',
+    type: 'mcp.ElicitationCapability',
+    children: {
+      form: {
+        kind: 'object',
+        field: 'ElicitationCapability.params.capabilities.elicitation.form',
+        type: 'struct {}',
+      },
+      url: {
+        kind: 'object',
+        field: 'ElicitationCapability.params.capabilities.elicitation.url',
+        type: 'struct {}',
+      },
+    },
+  },
+  tasks: {
+    kind: 'object',
+    field: 'ClientCapabilities.params.capabilities.tasks',
+    type: 'mcp.TasksCapability',
+    children: {
+      list: {
+        kind: 'object',
+        field: 'TasksCapability.params.capabilities.tasks.list',
+        type: 'struct {}',
+      },
+      cancel: {
+        kind: 'object',
+        field: 'TasksCapability.params.capabilities.tasks.cancel',
+        type: 'struct {}',
+      },
+      requests: {
+        kind: 'object',
+        field: 'TasksCapability.params.capabilities.tasks.requests',
+        type: 'mcp.TaskRequestsCapability',
+        children: {
+          tools: {
+            kind: 'object',
+            field: 'TaskRequestsCapability.params.capabilities.tasks.requests.tools',
+            type: 'struct { Call *struct {} "json:\\"call,omitempty\\"" }',
+            children: {
+              call: {
+                kind: 'object',
+                field: '.params.capabilities.tasks.requests.tools.call',
+                type: 'struct {}',
+              },
+            },
+          },
+          sampling: {
+            kind: 'object',
+            field: 'TaskRequestsCapability.params.capabilities.tasks.requests.sampling',
+            type: 'struct { CreateMessage *struct {} "json:\\"createMessage,omitempty\\"" }',
+            children: {
+              createMessage: {
+                kind: 'object',
+                field: '.params.capabilities.tasks.requests.sampling.createMessage',
+                type: 'struct {}',
+              },
+            },
+          },
+          elicitation: {
+            kind: 'object',
+            field: 'TaskRequestsCapability.params.capabilities.tasks.requests.elicitation',
+            type: 'struct { Create *struct {} "json:\\"create,omitempty\\"" }',
+            children: {
+              create: {
+                kind: 'object',
+                field: '.params.capabilities.tasks.requests.elicitation.create',
+                type: 'struct {}',
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+}
 
 const MCP_PARAMS_FIELDS: Record<string, McpFieldChecks> = Object.assign(Object.create(null), {
   // InitializeParams shadows the embedded Request.Params, so it has no _meta
@@ -703,112 +984,7 @@ const MCP_PARAMS_FIELDS: Record<string, McpFieldChecks> = Object.assign(Object.c
       kind: 'object',
       field: 'InitializeParams.params.capabilities',
       type: 'mcp.ClientCapabilities',
-      children: {
-        extensions: {
-          kind: 'object',
-          field: 'ClientCapabilities.params.capabilities.extensions',
-          type: 'map[string]interface {}',
-        },
-        experimental: {
-          kind: 'object',
-          field: 'ClientCapabilities.params.capabilities.experimental',
-          type: 'map[string]interface {}',
-        },
-        roots: {
-          kind: 'object',
-          field: 'ClientCapabilities.params.capabilities.roots',
-          type: 'struct { ListChanged bool "json:\\"listChanged,omitempty\\"" }',
-          children: {
-            listChanged: {
-              kind: 'bool',
-              field: '.params.capabilities.roots.listChanged',
-              type: 'bool',
-            },
-          },
-        },
-        sampling: {
-          kind: 'object',
-          field: 'ClientCapabilities.params.capabilities.sampling',
-          type: 'struct {}',
-        },
-        elicitation: {
-          kind: 'object',
-          field: 'ClientCapabilities.params.capabilities.elicitation',
-          type: 'mcp.ElicitationCapability',
-          children: {
-            form: {
-              kind: 'object',
-              field: 'ElicitationCapability.params.capabilities.elicitation.form',
-              type: 'struct {}',
-            },
-            url: {
-              kind: 'object',
-              field: 'ElicitationCapability.params.capabilities.elicitation.url',
-              type: 'struct {}',
-            },
-          },
-        },
-        tasks: {
-          kind: 'object',
-          field: 'ClientCapabilities.params.capabilities.tasks',
-          type: 'mcp.TasksCapability',
-          children: {
-            list: {
-              kind: 'object',
-              field: 'TasksCapability.params.capabilities.tasks.list',
-              type: 'struct {}',
-            },
-            cancel: {
-              kind: 'object',
-              field: 'TasksCapability.params.capabilities.tasks.cancel',
-              type: 'struct {}',
-            },
-            requests: {
-              kind: 'object',
-              field: 'TasksCapability.params.capabilities.tasks.requests',
-              type: 'mcp.TaskRequestsCapability',
-              children: {
-                tools: {
-                  kind: 'object',
-                  field: 'TaskRequestsCapability.params.capabilities.tasks.requests.tools',
-                  type: 'struct { Call *struct {} "json:\\"call,omitempty\\"" }',
-                  children: {
-                    call: {
-                      kind: 'object',
-                      field: '.params.capabilities.tasks.requests.tools.call',
-                      type: 'struct {}',
-                    },
-                  },
-                },
-                sampling: {
-                  kind: 'object',
-                  field: 'TaskRequestsCapability.params.capabilities.tasks.requests.sampling',
-                  type: 'struct { CreateMessage *struct {} "json:\\"createMessage,omitempty\\"" }',
-                  children: {
-                    createMessage: {
-                      kind: 'object',
-                      field: '.params.capabilities.tasks.requests.sampling.createMessage',
-                      type: 'struct {}',
-                    },
-                  },
-                },
-                elicitation: {
-                  kind: 'object',
-                  field: 'TaskRequestsCapability.params.capabilities.tasks.requests.elicitation',
-                  type: 'struct { Create *struct {} "json:\\"create,omitempty\\"" }',
-                  children: {
-                    create: {
-                      kind: 'object',
-                      field: '.params.capabilities.tasks.requests.elicitation.create',
-                      type: 'struct {}',
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
+      children: MCP_CLIENT_CAPABILITIES_FIELDS,
     },
     clientInfo: {
       kind: 'object',
@@ -841,17 +1017,14 @@ const MCP_PARAMS_FIELDS: Record<string, McpFieldChecks> = Object.assign(Object.c
               type: '[]string',
               elementKind: 'string',
             },
+            theme: { kind: 'string', field: 'Icon.params.clientInfo.icons.theme', type: 'mcp.IconTheme' },
           },
         },
       },
     },
   },
   ping: {
-    _meta: {
-      kind: 'object',
-      field: 'RequestParams.Request.params._meta',
-      type: 'map[string]interface {}',
-    },
+    _meta: mcpMetaCheck('RequestParams.Request.params._meta'),
   },
   'tools/list': {
     cursor: {
@@ -859,80 +1032,80 @@ const MCP_PARAMS_FIELDS: Record<string, McpFieldChecks> = Object.assign(Object.c
       field: 'PaginatedParams.PaginatedRequest.params.cursor',
       type: 'mcp.Cursor',
     },
-    _meta: {
-      kind: 'object',
-      field: 'PaginatedParams.PaginatedRequest.params._meta',
-      type: 'map[string]interface {}',
-    },
+    _meta: mcpMetaCheck('PaginatedParams.PaginatedRequest.params._meta'),
   },
+  // decoded by CallToolParams.UnmarshalJSON; arguments is only decoded (into an
+  // any) once every other field has, see mcpCallTool
   'tools/call': {
-    name: { kind: 'string', field: 'CallToolParams.params.name', type: 'string' },
-    _meta: {
-      kind: 'object',
-      field: 'CallToolParams.params._meta',
-      type: 'map[string]interface {}',
-    },
+    name: { kind: 'string', field: 'CallToolRequest.params.name', type: 'string' },
+    _meta: mcpMetaCheck('CallToolRequest.params._meta'),
     task: {
       kind: 'object',
-      field: 'CallToolParams.params.task',
+      field: 'CallToolRequest.params.task',
       type: 'mcp.TaskParams',
       children: {
-        // the literal is range checked in mcpCallTool
-        ttl: { kind: 'number', field: 'TaskParams.params.task.ttl', type: 'int64' },
+        ttl: { kind: 'int64', field: 'CallToolRequest.params.task.ttl', type: 'int64' },
       },
     },
+    inputResponses: {
+      kind: 'map',
+      field: 'CallToolRequest.params.MultiRoundTripParams.inputResponses',
+      type: 'mcp.InputResponses',
+      opaqueValues: true,
+    },
+    requestState: {
+      kind: 'string',
+      field: 'CallToolRequest.params.MultiRoundTripParams.requestState',
+      type: 'string',
+    },
+  },
+  'server/discover': {
+    _meta: mcpMetaCheck('DiscoverParams.params._meta'),
+  },
+  'subscriptions/listen': {
+    notifications: {
+      kind: 'object',
+      field: 'SubscriptionsListenParams.params.notifications',
+      type: 'mcp.SubscriptionFilter',
+      children: {
+        toolsListChanged: {
+          kind: 'bool',
+          field: 'SubscriptionFilter.params.notifications.toolsListChanged',
+          type: 'bool',
+        },
+        promptsListChanged: {
+          kind: 'bool',
+          field: 'SubscriptionFilter.params.notifications.promptsListChanged',
+          type: 'bool',
+        },
+        resourcesListChanged: {
+          kind: 'bool',
+          field: 'SubscriptionFilter.params.notifications.resourcesListChanged',
+          type: 'bool',
+        },
+        resourceSubscriptions: {
+          kind: 'array',
+          field: 'SubscriptionFilter.params.notifications.resourceSubscriptions',
+          type: '[]string',
+          elementKind: 'string',
+        },
+      },
+    },
+    _meta: mcpMetaCheck('SubscriptionsListenParams.params._meta'),
   },
 })
 
-// the params fields Go decodes into interface values, where a float it cannot
-// represent fails the request
-function mcpOverflowField(
-  method: string,
-  params: Record<string, unknown>,
-): { field: string; path: string[] } | null {
-  // InitializeParams shadows the embedded Request.Params, so it has no _meta
-  const metaOwner =
-    method === 'tools/call'
-      ? 'CallToolParams.params._meta'
-      : method === 'tools/list'
-        ? 'PaginatedParams.PaginatedRequest.params._meta'
-        : method === 'ping'
-          ? 'RequestParams.Request.params._meta'
-          : null
-  if (metaOwner !== null && hasNonFiniteNumber(params._meta)) {
-    return { field: metaOwner, path: ['params', '_meta'] }
-  }
-
-  // capabilities only exists on initialize
-  if (method === 'initialize') {
-    const capabilities = params.capabilities
-    if (isPlainObject(capabilities)) {
-      if (hasNonFiniteNumber(capabilities.extensions)) {
-        return {
-          field: 'ClientCapabilities.params.capabilities.extensions',
-          path: ['params', 'capabilities', 'extensions'],
-        }
-      }
-      if (hasNonFiniteNumber(capabilities.experimental)) {
-        return {
-          field: 'ClientCapabilities.params.capabilities.experimental',
-          path: ['params', 'capabilities', 'experimental'],
-        }
-      }
-    }
-  }
-  return null
-}
-
-function validateMcpParams(method: string, params: Record<string, unknown>): string | null {
+function validateMcpParams(method: string, params: Record<string, unknown>, rawParams: string | null): string | null {
   const checks = Object.hasOwn(MCP_PARAMS_FIELDS, method) ? MCP_PARAMS_FIELDS[method] : undefined
   if (checks === undefined) {
     return null
   }
-  return validateMcpFields(params, checks)
+  return validateMcpFields(params, checks, rawParams)
 }
 
-function validateMcpFields(params: Record<string, unknown>, checks: McpFieldChecks): string | null {
+// raw is the literal of the object being checked, so numbers can be judged the
+// way they were written
+function validateMcpFields(params: Record<string, unknown>, checks: McpFieldChecks, raw: string | null): string | null {
   for (const key of Object.keys(params)) {
     const check = Object.hasOwn(checks, key) ? checks[key] : undefined
     if (check === undefined) {
@@ -944,9 +1117,11 @@ function validateMcpFields(params: Record<string, unknown>, checks: McpFieldChec
       // JSON null leaves the field untouched
       continue
     }
+    const literal = raw === null ? null : rawJsonMember(raw, key)
+    const typeError = `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
     if (check.kind === 'array') {
       if (!Array.isArray(value)) {
-        return `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
+        return typeError
       }
       if (check.elementKind === 'string') {
         for (const element of value) {
@@ -963,7 +1138,7 @@ function validateMcpFields(params: Record<string, unknown>, checks: McpFieldChec
           if (!isPlainObject(element)) {
             return `json: cannot unmarshal ${goJsonKind(element)} into Go struct field ${check.field} of type ${check.type.replace(/^\[\]/, '')}`
           }
-          const nested = validateMcpFields(element, check.elements)
+          const nested = validateMcpFields(element, check.elements, null)
           if (nested !== null) {
             return nested
           }
@@ -973,22 +1148,36 @@ function validateMcpFields(params: Record<string, unknown>, checks: McpFieldChec
     }
     if (check.kind === 'bool') {
       if (typeof value !== 'boolean') {
-        return `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
+        return typeError
       }
       continue
     }
-    if (check.kind === 'number') {
+    if (check.kind === 'int64') {
       if (typeof value !== 'number') {
-        return `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
+        return typeError
+      }
+      // only an in-range integer literal decodes into an int64
+      if (literal !== null && !isInt64Literal(literal)) {
+        return `json: cannot unmarshal number ${literal} into Go struct field ${check.field} of type ${check.type}`
+      }
+      continue
+    }
+    if (check.kind === 'map') {
+      if (!isPlainObject(value)) {
+        return typeError
+      }
+      // values decode into interface{}, where a float Go cannot represent fails
+      if (!check.opaqueValues && hasNonFiniteNumber(value)) {
+        return `json: cannot unmarshal number ${overflowingNumberLiteral(literal ?? '')} into Go struct field ${check.field} of type float64`
       }
       continue
     }
     if (check.kind === 'object') {
       if (!isPlainObject(value)) {
-        return `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
+        return typeError
       }
       if (check.children !== undefined) {
-        const nested = validateMcpFields(value, check.children)
+        const nested = validateMcpFields(value, check.children, literal)
         if (nested !== null) {
           return nested
         }
@@ -996,10 +1185,59 @@ function validateMcpFields(params: Record<string, unknown>, checks: McpFieldChec
       continue
     }
     if (typeof value !== 'string') {
-      return `json: cannot unmarshal ${goJsonKind(value)} into Go struct field ${check.field} of type ${check.type}`
+      return typeError
     }
   }
   return null
+}
+
+type McpEra = {
+  // the request declared protocol version 2026-07-28 or later
+  modern: boolean
+  // the version in params._meta, or '' when absent or not decodable
+  metaVersion: string
+  // the Mcp-Protocol-Version header, or ''
+  headerVersion: string
+}
+
+// a response the transport streams as SSE events instead of one JSON body
+type McpStream = { stream: Record<string, unknown>[] }
+type McpReply = Record<string, unknown> | McpStream
+
+function isMcpStream(reply: McpReply): reply is McpStream {
+  return Array.isArray((reply as McpStream).stream)
+}
+
+// params._meta as a { params: { _meta *mcp.Meta } } wrapper decodes it: null
+// when params or _meta is missing, or when the wrapper fails to decode
+function mcpRequestMeta(message: Record<string, unknown>): Record<string, unknown> | null {
+  const params = message.params
+  if (!isPlainObject(params)) {
+    return null
+  }
+  const meta = params._meta
+  // Meta.UnmarshalJSON decodes into a map[string]any
+  if (!isPlainObject(meta) || hasNonFiniteNumber(meta)) {
+    return null
+  }
+  return meta
+}
+
+function mcpMetaProtocolVersion(meta: Record<string, unknown> | null): string {
+  const version = meta === null ? undefined : meta[MCP_META_PROTOCOL_VERSION]
+  return typeof version === 'string' ? version : ''
+}
+
+// detectRequestEra: either the body or the header naming 2026-07-28 or later
+// makes the request modern
+function detectMcpEra(c: AppContext, message: Record<string, unknown>): McpEra {
+  const headerVersion = mcpHeader(c, MCP_PROTOCOL_VERSION_HEADER)
+  const metaVersion = mcpMetaProtocolVersion(mcpRequestMeta(message))
+  return {
+    modern: isModernMcpProtocol(metaVersion) || isModernMcpProtocol(headerVersion),
+    metaVersion,
+    headerVersion,
+  }
 }
 
 async function handleMcpMessage(
@@ -1007,7 +1245,7 @@ async function handleMcpMessage(
   pathDeviceKey: string,
   message: Record<string, unknown>,
   raw: string,
-): Promise<Record<string, unknown> | null> {
+): Promise<McpReply | null> {
   const id = (message.id ?? null) as JsonRpcId
 
   // the base message decodes the ID into an any, so a number Go cannot represent
@@ -1041,6 +1279,50 @@ async function handleMcpMessage(
 
   const method = typeof message.method === 'string' ? message.method : ''
 
+  // extractRequestProtocolInfo: only a _meta naming 2026-07-28 or later makes
+  // the request modern, which then has to carry its client capabilities
+  const meta = mcpRequestMeta(message)
+  const protocolVersion = mcpMetaProtocolVersion(meta)
+  const modern = isModernMcpProtocol(protocolVersion)
+  if (modern && meta !== null) {
+    const capabilities = meta[MCP_META_CLIENT_CAPABILITIES]
+    if (capabilities === undefined || capabilities === null) {
+      return jsonRpcError(
+        id,
+        MCP_MISSING_REQUIRED_CLIENT_CAPABILITY,
+        `missing required client capability: ${goQuote(MCP_META_CLIENT_CAPABILITIES)}`,
+      )
+    }
+    if (
+      !isPlainObject(capabilities) ||
+      validateMcpFields(capabilities, MCP_CLIENT_CAPABILITIES_FIELDS, null) !== null
+    ) {
+      return jsonRpcError(
+        id,
+        MCP_HEADER_MISMATCH,
+        `header mismatch: invalid _meta field ${MCP_META_CLIENT_CAPABILITIES}`,
+      )
+    }
+    if (!MCP_VALID_PROTOCOL_VERSIONS.includes(protocolVersion)) {
+      return mcpUnsupportedVersionError(id, protocolVersion)
+    }
+    const headerError = validateMcpStandardHeaders(c, method, message.params)
+    if (headerError !== null) {
+      return jsonRpcError(id, MCP_HEADER_MISMATCH, headerError)
+    }
+  }
+
+  if (modern && MCP_REMOVED_IN_MODERN_METHODS.has(method)) {
+    return jsonRpcError(id, -32601, `${goQuote(method)} was removed in protocol version ${MCP_MODERN_PROTOCOL_VERSION}`)
+  }
+  if (!modern && MCP_MODERN_ONLY_METHODS.has(method)) {
+    return jsonRpcError(
+      id,
+      -32601,
+      `${goQuote(method)} requires protocol version ${MCP_MODERN_PROTOCOL_VERSION} or later`,
+    )
+  }
+
   const unsupported = Object.hasOwn(MCP_UNSUPPORTED_METHODS, method) ? MCP_UNSUPPORTED_METHODS[method] : undefined
   if (unsupported !== undefined) {
     return jsonRpcError(id, -32601, unsupported)
@@ -1067,48 +1349,156 @@ async function handleMcpMessage(
   const params = isPlainObject(rawParams) ? rawParams : {}
   const generic = pathDeviceKey === ''
 
-  const fieldError = validateMcpParams(method, params)
+  const fieldError = validateMcpParams(method, params, rawJsonMember(raw, 'params'))
   if (fieldError !== null) {
     return jsonRpcError(id, -32600, unparsableMessage(method, fieldError))
-  }
-
-  // extensions, experimental and _meta decode into maps of any
-  const overflow = mcpOverflowField(method, params)
-  if (overflow !== null) {
-    const scoped = rawJsonPath(raw, overflow.path) ?? raw
-    return jsonRpcError(
-      id,
-      -32600,
-      unparsableMessage(
-        method,
-        `json: cannot unmarshal number ${overflowingNumberLiteral(scoped)} into Go struct field ${overflow.field} of type float64`,
-      ),
-    )
   }
 
   switch (method) {
     case 'initialize': {
       return jsonRpcResult(id, {
         protocolVersion: negotiateMcpProtocolVersion(params.protocolVersion),
-        capabilities: { tools: { listChanged: true } },
-        serverInfo: {
-          name: generic ? MCP_SERVER_NAME : MCP_SERVER_NAME_SPECIFIC,
-          version: INFO_VERSION,
-        },
+        // WithToolCapabilities(false): listChanged is omitted
+        capabilities: { tools: {} },
+        serverInfo: mcpServerInfo(generic),
       })
     }
     case 'ping':
       return jsonRpcResult(id, {})
     case 'tools/list':
-      return mcpListTools(id, params, generic)
+      return mcpListTools(id, params, generic, modern)
     case 'tools/call':
-      return mcpCallTool(c, pathDeviceKey, id, params, raw)
+      return mcpCallTool(c, pathDeviceKey, id, params, raw, modern)
+    case 'server/discover':
+      return jsonRpcResult(
+        id,
+        decorateMcpResult(
+          {
+            supportedVersions: MCP_VALID_PROTOCOL_VERSIONS,
+            capabilities: { tools: {} },
+          },
+          generic,
+          true,
+        ),
+      )
+    case 'subscriptions/listen':
+      return mcpSubscriptionsListen(id, generic)
     default:
       return jsonRpcError(id, -32601, `Method ${method} not found`)
   }
 }
 
-function mcpListTools(id: JsonRpcId, params: Record<string, unknown>, generic: boolean): Record<string, unknown> {
+function mcpServerInfo(generic: boolean): Record<string, unknown> {
+  return {
+    name: generic ? MCP_SERVER_NAME : MCP_SERVER_NAME_SPECIFIC,
+    version: INFO_VERSION,
+  }
+}
+
+// decorateResponse: a 2026-07-28 result names the server in _meta and carries
+// resultType, plus the default caching hints on list and discover results
+function decorateMcpResult(
+  result: Record<string, unknown>,
+  generic: boolean,
+  cacheable: boolean,
+): Record<string, unknown> {
+  const decorated: Record<string, unknown> = {
+    _meta: { [MCP_META_SERVER_INFO]: mcpServerInfo(generic) },
+    resultType: 'complete',
+  }
+  if (cacheable) {
+    decorated.ttlMs = 0
+    decorated.cacheScope = 'private'
+  }
+  return Object.assign(decorated, result)
+}
+
+// subscriptions/listen: this server has no listChanged capability, so nothing
+// can be subscribed to; the stream carries the acknowledgement and closes.
+// Upstream races the acknowledgement against the response and drops it about
+// half the time; it is always sent here.
+function mcpSubscriptionsListen(id: JsonRpcId, generic: boolean): McpStream {
+  return {
+    stream: [
+      {
+        jsonrpc: '2.0',
+        method: 'notifications/subscriptions/acknowledged',
+        params: { _meta: { [MCP_META_SUBSCRIPTION_ID]: id }, notifications: {} },
+      },
+      jsonRpcResult(id, {
+        _meta: { [MCP_META_SERVER_INFO]: mcpServerInfo(generic), [MCP_META_SUBSCRIPTION_ID]: id },
+        resultType: 'complete',
+      }),
+    ],
+  }
+}
+
+function mcpUnsupportedVersionError(id: JsonRpcId, version: string): Record<string, unknown> {
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: {
+      code: MCP_UNSUPPORTED_PROTOCOL_VERSION,
+      message: `unsupported protocol version: ${goQuote(version)} (supported: [${MCP_VALID_PROTOCOL_VERSIONS.join(' ')}])`,
+      data: { supported: MCP_VALID_PROTOCOL_VERSIONS, requested: version },
+    },
+  }
+}
+
+// ValidateStandardHeaders: Mcp-Method mirrors the method, and Mcp-Name mirrors
+// params.name for tools/call and prompts/get, params.uri for resources/read
+function validateMcpStandardHeaders(c: AppContext, method: string, rawParams: unknown): string | null {
+  const headerMethod = mcpHeaderBytes(c, MCP_METHOD_HEADER)
+  if (headerMethod.length === 0) {
+    return `header mismatch: ${MCP_METHOD_HEADER}: missing required header`
+  }
+  const methodBytes = utf8Bytes(method)
+  if (!sameBytes(headerMethod, methodBytes)) {
+    return `header mismatch: ${MCP_METHOD_HEADER}: header value ${goQuote(headerMethod)} does not match body value ${goQuote(methodBytes)}`
+  }
+
+  const nameField = method === 'resources/read' ? 'uri' : method === 'tools/call' || method === 'prompts/get' ? 'name' : null
+  if (nameField === null) {
+    return null
+  }
+  const headerName = mcpHeaderBytes(c, MCP_NAME_HEADER)
+  if (headerName.length === 0) {
+    return `header mismatch: ${MCP_NAME_HEADER}: missing required header for method ${goQuote(method)}`
+  }
+  const decoded = decodeMcpHeaderValue(headerName)
+  if (decoded === null) {
+    return `header mismatch: ${MCP_NAME_HEADER}: invalid Base64 encoding`
+  }
+  const params = isPlainObject(rawParams) ? rawParams : {}
+  const bodyName = params[nameField]
+  if (bodyName !== undefined && bodyName !== null && typeof bodyName !== 'string') {
+    return `header mismatch: ${MCP_NAME_HEADER}: failed to extract name from parameters for method ${goQuote(method)}`
+  }
+  const bodyBytes = utf8Bytes(typeof bodyName === 'string' ? bodyName : '')
+  if (!sameBytes(decoded, bodyBytes)) {
+    return `header mismatch: ${MCP_NAME_HEADER}: header value ${goQuote(decoded)} does not match body value ${goQuote(bodyBytes)}`
+  }
+  return null
+}
+
+// DecodeHeaderValue: a value wrapped in =?base64?...?= carries Base64 bytes
+function decodeMcpHeaderValue(value: number[]): number[] | null {
+  const text = String.fromCharCode(...value)
+  const prefix = '=?base64?'
+  const suffix = '?='
+  if (!text.startsWith(prefix) || !text.slice(prefix.length).endsWith(suffix)) {
+    return value
+  }
+  const decoded = goStdBase64DecodeBytes(text.slice(prefix.length, text.length - suffix.length))
+  return Array.isArray(decoded) ? decoded : null
+}
+
+function mcpListTools(
+  id: JsonRpcId,
+  params: Record<string, unknown>,
+  generic: boolean,
+  modern: boolean,
+): Record<string, unknown> {
   const rawCursor = params.cursor
   const cursor = typeof rawCursor === 'string' ? rawCursor : ''
   let after = ''
@@ -1121,7 +1511,7 @@ function mcpListTools(id: JsonRpcId, params: Record<string, unknown>, generic: b
   }
 
   const tools = cursor === '' || MCP_TOOL_NAME > after ? [mcpNotifyTool(generic)] : []
-  return jsonRpcResult(id, { tools })
+  return jsonRpcResult(id, modern ? decorateMcpResult({ tools }, generic, true) : { tools })
 }
 
 async function mcpCallTool(
@@ -1130,30 +1520,32 @@ async function mcpCallTool(
   id: JsonRpcId,
   params: Record<string, unknown>,
   raw: string,
+  modern: boolean,
 ): Promise<Record<string, unknown>> {
-  // task.ttl is an int64, so only an in-range integer literal decodes
-  const ttlLiteral = rawJsonPath(raw, ['params', 'task', 'ttl'])
-  if (ttlLiteral !== null && ttlLiteral !== 'null' && !isInt64Literal(ttlLiteral)) {
-    return jsonRpcError(
-      id,
-      -32600,
-      unparsableMessage(
-        'tools/call',
-        `json: cannot unmarshal number ${ttlLiteral} into Go struct field TaskParams.params.task.ttl of type int64`,
-      ),
-    )
-  }
-  // Arguments decodes into an any, so an unrepresentable float fails the request
+  // Arguments is decoded into an any after the rest of the params, so an
+  // unrepresentable float fails the request
   if (hasNonFiniteNumber(params.arguments)) {
     return jsonRpcError(
       id,
       -32600,
       unparsableMessage(
         'tools/call',
-        `json: cannot unmarshal number ${overflowingNumberLiteral(rawJsonPath(raw, ['params', 'arguments']) ?? raw)} into Go struct field CallToolParams.params.arguments of type float64`,
+        `json: cannot unmarshal number ${overflowingNumberLiteral(rawJsonPath(raw, ['params', 'arguments']) ?? raw)} into Go struct field CallToolRequest.params of type float64`,
       ),
     )
   }
+  // CallToolResult marshals through a map, so a decorated result has sorted keys
+  const toolResult = (result: Record<string, unknown>) =>
+    jsonRpcResult(
+      id,
+      modern
+        ? sortedKeys({
+            ...result,
+            _meta: { [MCP_META_SERVER_INFO]: mcpServerInfo(pathDeviceKey === '') },
+            resultType: 'complete',
+          })
+        : result,
+    )
 
   const rawName = params.name
   const name = typeof rawName === 'string' ? rawName : ''
@@ -1162,7 +1554,7 @@ async function mcpCallTool(
   }
 
   if (!isPlainObject(params.arguments)) {
-    return jsonRpcResult(id, mcpToolError('Invalid arguments format'))
+    return toolResult(mcpToolError('Invalid arguments format'))
   }
   const args = nullObject()
   assignParams(args, params.arguments)
@@ -1173,7 +1565,7 @@ async function mcpCallTool(
     deviceKey = pathDeviceKey
   }
   if (deviceKey === '') {
-    return jsonRpcResult(id, mcpToolError('device_key is required'))
+    return toolResult(mcpToolError('device_key is required'))
   }
   args.device_key = deviceKey
 
@@ -1191,9 +1583,9 @@ async function mcpCallTool(
   }
 
   if (err) {
-    return jsonRpcResult(id, mcpToolError(`Failed to send notification: ${err.message} (code ${code})`))
+    return toolResult(mcpToolError(`Failed to send notification: ${err.message} (code ${code})`))
   }
-  return jsonRpcResult(id, {
+  return toolResult({
     content: [{ type: 'text', text: 'Notification sent successfully' }],
   })
 }
@@ -1269,28 +1661,58 @@ function unparsableMessage(method: string, reason: string): string {
   return `unparsable ${method} request: ${reason}`
 }
 
+// NegotiateLegacyVersion: initialize can never negotiate 2026-07-28 or later
 function negotiateMcpProtocolVersion(requested: unknown): string {
   const version = typeof requested === 'string' && requested !== '' ? requested : MCP_FALLBACK_PROTOCOL_VERSION
-  return MCP_VALID_PROTOCOL_VERSIONS.includes(version) ? version : MCP_LATEST_PROTOCOL_VERSION
+  return MCP_VALID_PROTOCOL_VERSIONS.includes(version) && !isModernMcpProtocol(version)
+    ? version
+    : MCP_LATEST_LEGACY_PROTOCOL_VERSION
+}
+
+// versions compare as ISO dates, so anything sorting after 2026-07-28 is modern
+function isModernMcpProtocol(version: string): boolean {
+  return version >= MCP_MODERN_PROTOCOL_VERSION
 }
 
 function generateMcpSessionId(): string {
   return `${MCP_SESSION_ID_PREFIX}${crypto.randomUUID()}`
 }
 
-function mcpSessionStore(generic: boolean): Set<string> {
+function mcpSessionStore(generic: boolean): Map<string, number> {
   return generic ? mcpActiveSessions.generic : mcpActiveSessions.specific
 }
 
 function rememberMcpSession(sessionId: string, generic: boolean): void {
   const store = mcpSessionStore(generic)
-  if (store.size >= MCP_SESSION_LIMIT) {
-    const oldest = store.values().next()
+  if (!store.has(sessionId) && store.size >= MCP_SESSION_LIMIT) {
+    const oldest = store.keys().next()
     if (!oldest.done) {
       store.delete(oldest.value)
     }
   }
-  store.add(sessionId)
+  store.set(sessionId, Date.now())
+}
+
+// touchSession: every legacy POST carrying the session keeps it alive
+function touchMcpSession(sessionId: string, generic: boolean): void {
+  const store = mcpSessionStore(generic)
+  if (store.has(sessionId)) {
+    store.set(sessionId, Date.now())
+  }
+}
+
+// the idle sweeper has removed a session once it went 10 minutes untouched
+function hasActiveMcpSession(sessionId: string, generic: boolean): boolean {
+  const store = mcpSessionStore(generic)
+  const lastActive = store.get(sessionId)
+  if (lastActive === undefined) {
+    return false
+  }
+  if (Date.now() - lastActive >= MCP_SESSION_IDLE_TTL_MS) {
+    store.delete(sessionId)
+    return false
+  }
+  return true
 }
 
 // StatelessGeneratingSessionIdManager only validates the format, not existence
@@ -1336,6 +1758,11 @@ function isJsonEmpty(value: unknown): boolean {
 // base64.StdEncoding.DecodeString, a port of decodeQuantum so CorruptInputError
 // offsets land exactly where Go reports them
 function goStdBase64Decode(src: string): string | { at: number } {
+  const decoded = goStdBase64DecodeBytes(src)
+  return Array.isArray(decoded) ? new TextDecoder().decode(new Uint8Array(decoded)) : decoded
+}
+
+function goStdBase64DecodeBytes(src: string): number[] | { at: number } {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
   const bytes: number[] = []
   let si = 0
@@ -1423,7 +1850,112 @@ function goStdBase64Decode(src: string): string | { at: number } {
     }
   }
 
-  return new TextDecoder().decode(new Uint8Array(bytes))
+  return bytes
+}
+
+function sortedKeys(value: Record<string, unknown>): Record<string, unknown> {
+  const sorted: Record<string, unknown> = {}
+  for (const key of Object.keys(value).sort()) {
+    sorted[key] = value[key]
+  }
+  return sorted
+}
+
+function utf8Bytes(value: string): number[] {
+  return Array.from(new TextEncoder().encode(value))
+}
+
+function sameBytes(a: number[], b: number[]): boolean {
+  return a.length === b.length && a.every((byte, index) => byte === b[index])
+}
+
+// a request header as Go's http.Header.Get returns it
+function mcpHeader(c: AppContext, name: string): string {
+  return goDecodeUtf8(mcpHeaderBytes(c, name))
+}
+
+// Go compares header values as raw bytes; the Workers runtime has already
+// decoded them as UTF-8 (invalid bytes arrive as U+FFFD)
+function mcpHeaderBytes(c: AppContext, name: string): number[] {
+  return utf8Bytes(c.req.header(name) ?? '')
+}
+
+// string(bytes) as encoding/json writes it: every invalid byte becomes U+FFFD
+function goDecodeUtf8(bytes: number[]): string {
+  let out = ''
+  let i = 0
+  while (i < bytes.length) {
+    const [rune, width] = goDecodeRune(bytes, i)
+    out += rune === null ? '\uFFFD' : String.fromCodePoint(rune)
+    i += width
+  }
+  return out
+}
+
+// utf8.DecodeRune: null for an invalid encoding, which always consumes 1 byte
+function goDecodeRune(bytes: number[], i: number): [number | null, number] {
+  const b0 = bytes[i]
+  if (b0 < 0x80) {
+    return [b0, 1]
+  }
+  const cont = (k: number, lo = 0x80, hi = 0xbf) => i + k < bytes.length && bytes[i + k] >= lo && bytes[i + k] <= hi
+  if (b0 >= 0xc2 && b0 <= 0xdf && cont(1)) {
+    return [((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f), 2]
+  }
+  if (b0 >= 0xe0 && b0 <= 0xef) {
+    const lo = b0 === 0xe0 ? 0xa0 : 0x80
+    const hi = b0 === 0xed ? 0x9f : 0xbf
+    if (cont(1, lo, hi) && cont(2)) {
+      return [((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f), 3]
+    }
+  }
+  if (b0 >= 0xf0 && b0 <= 0xf4) {
+    const lo = b0 === 0xf0 ? 0x90 : 0x80
+    const hi = b0 === 0xf4 ? 0x8f : 0xbf
+    if (cont(1, lo, hi) && cont(2) && cont(3)) {
+      return [
+        ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f),
+        4,
+      ]
+    }
+  }
+  return [null, 1]
+}
+
+// strconv.Quote
+function goQuote(value: string | number[]): string {
+  const bytes = typeof value === 'string' ? utf8Bytes(value) : value
+  const hex = (n: number, width: number) => n.toString(16).padStart(width, '0')
+  let out = '"'
+  let i = 0
+  while (i < bytes.length) {
+    const [rune, width] = goDecodeRune(bytes, i)
+    i += width
+    if (rune === null) {
+      out += `\\x${hex(bytes[i - 1], 2)}`
+      continue
+    }
+    if (rune === 0x22 || rune === 0x5c) {
+      out += `\\${String.fromCharCode(rune)}`
+      continue
+    }
+    const char = String.fromCodePoint(rune)
+    if (char === ' ' || /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u.test(char)) {
+      out += char
+      continue
+    }
+    const named: Record<number, string> = { 7: 'a', 8: 'b', 12: 'f', 10: 'n', 13: 'r', 9: 't', 11: 'v' }
+    if (named[rune] !== undefined) {
+      out += `\\${named[rune]}`
+    } else if (rune < 0x20 || rune === 0x7f) {
+      out += `\\x${hex(rune, 2)}`
+    } else if (rune < 0x10000) {
+      out += `\\u${hex(rune, 4)}`
+    } else {
+      out += `\\U${hex(rune, 8)}`
+    }
+  }
+  return `${out}"`
 }
 
 function jsonRpcResult(id: JsonRpcId, result: unknown): Record<string, unknown> {
@@ -1481,6 +2013,7 @@ async function push(db: D1Database, params: Record<string, unknown>): Promise<[n
   const msg: PushMessage = {
     id: '',
     deviceToken: '',
+    deviceType: DEVICE_TYPE_IOS,
     deviceKey: '',
     subtitle: '',
     title: '',
@@ -1537,7 +2070,9 @@ async function push(db: D1Database, params: Record<string, unknown>): Promise<[n
   }
 
   try {
-    msg.deviceToken = await deviceTokenByKey(db, msg.deviceKey)
+    const record = await deviceTokenByKey(db, msg.deviceKey)
+    msg.deviceToken = record.token
+    msg.deviceType = record.type
   } catch (err) {
     return [400, new Error(`failed to get device token: ${(err as Error).message}`)]
   }
@@ -1584,7 +2119,7 @@ async function pushToApns(msg: PushMessage): Promise<{ status: number; reason: s
 
   const headers: HeadersInit = {
     authorization: `bearer ${jwt}`,
-    'apns-topic': APNS_TOPIC,
+    'apns-topic': msg.deviceType === DEVICE_TYPE_WATCHOS ? APNS_WATCHOS_TOPIC : APNS_TOPIC,
     'apns-push-type': pushIsDelete ? 'background' : 'alert',
     'apns-expiration': String(Math.floor(Date.now() / 1000) + 24 * 60 * 60),
     'content-type': 'application/json; charset=utf-8',
@@ -1745,20 +2280,36 @@ async function countAll(db: D1Database): Promise<number> {
   return Number(row?.count ?? 0)
 }
 
-async function deviceTokenByKey(db: D1Database, key: string): Promise<string> {
-  const row = await db.prepare('SELECT device_token FROM devices WHERE device_key = ?1 LIMIT 1').bind(key).first<{
-    device_token: string
-  }>()
+type DeviceRecord = {
+  token: string
+  type: string
+}
+
+async function deviceTokenByKey(db: D1Database, key: string): Promise<DeviceRecord> {
+  const row = await db
+    .prepare('SELECT device_token, device_type FROM devices WHERE device_key = ?1 LIMIT 1')
+    .bind(key)
+    .first<{ device_token: string; device_type: string | null }>()
   if (!row) {
     throw new Error(`failed to get [${key}] device token from database`)
   }
   if (row.device_token.length === 0) {
     throw new Error('device token invalid')
   }
-  return row.device_token
+  return { token: row.device_token, type: normalizeDeviceType(row.device_type ?? '') }
 }
 
-async function saveDeviceTokenByKey(db: D1Database, key: string, token: string): Promise<string> {
+// strings.ToLower maps rune by rune, so U+0130 becomes a plain 'i' where
+// String.prototype.toLowerCase appends a combining dot
+function goToLower(value: string): string {
+  return value.replace(/\u0130/g, 'i').toLowerCase()
+}
+
+function normalizeDeviceType(deviceType: string): string {
+  return deviceType === '' ? DEVICE_TYPE_IOS : deviceType
+}
+
+async function saveDeviceTokenByKey(db: D1Database, key: string, token: string, deviceType: string): Promise<string> {
   let nextKey = key
   if (nextKey !== '') {
     const exists = await db.prepare('SELECT 1 AS ok FROM devices WHERE device_key = ?1 LIMIT 1').bind(nextKey).first<{
@@ -1777,14 +2328,15 @@ async function saveDeviceTokenByKey(db: D1Database, key: string, token: string):
   await db
     .prepare(
       `
-      INSERT INTO devices (device_key, device_token, created_at, updated_at)
-      VALUES (?1, ?2, COALESCE((SELECT created_at FROM devices WHERE device_key = ?1), ?3), ?3)
+      INSERT INTO devices (device_key, device_token, device_type, created_at, updated_at)
+      VALUES (?1, ?2, ?4, COALESCE((SELECT created_at FROM devices WHERE device_key = ?1), ?3), ?3)
       ON CONFLICT(device_key) DO UPDATE SET
         device_token = excluded.device_token,
+        device_type = excluded.device_type,
         updated_at = excluded.updated_at
       `,
     )
-    .bind(nextKey, token, now)
+    .bind(nextKey, token, now, normalizeDeviceType(deviceType))
     .run()
 
   return nextKey
