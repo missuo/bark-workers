@@ -1,9 +1,15 @@
 name = "bark-workers"
 main = "src/index.ts"
 compatibility_date = "2026-03-04"
+workers_dev = false
+preview_urls = false
 
 [[d1_databases]]
 binding = "DB"
 database_name = "bark-workers"
 database_id = "52e23fcc-59b4-4a6f-a21f-e5b4e42887f6"
 migrations_dir = "migrations"
+
+[[routes]]
+pattern = "bark.ws"
+custom_domain = true
